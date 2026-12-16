@@ -62,8 +62,8 @@ def commit_ids(repository):
     return git(repository, "rev-list", "--reverse", "HEAD").decode("ascii").splitlines()
 
 
-def source_fingerprint(repository):
-    """Cover names and bytes in the fixture worktree and its small .git directory."""
+def directory_fingerprint(repository):
+    """Cover paths and bytes in a small fixture directory, including its store."""
     digest = hashlib.sha256()
     for path in sorted(repository.rglob("*")):
         relative_path = path.relative_to(repository).as_posix().encode("utf-8")

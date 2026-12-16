@@ -4,7 +4,7 @@ import argparse
 import json
 from pathlib import Path
 
-from git_fixture import commit_ids, create_git_fixture, read_snapshot, revision_metadata, source_fingerprint
+from git_fixture import commit_ids, create_git_fixture, directory_fingerprint, read_snapshot, revision_metadata
 from lore_writer import write_revisions
 
 
@@ -15,7 +15,7 @@ def main():
     output.mkdir(exist_ok=False)
     source = output / "git"
     create_git_fixture(source)
-    before = source_fingerprint(source)
+    before = directory_fingerprint(source)
 
     commits = commit_ids(source)
     if len(commits) != 3:
@@ -24,7 +24,7 @@ def main():
     hashes = write_revisions(output / "lore", revisions)
     if len(set(hashes)) != len(commits):
         raise RuntimeError(f"Expected exactly three distinct Lore revisions, got {hashes}")
-    if source_fingerprint(source) != before:
+    if directory_fingerprint(source) != before:
         raise RuntimeError("The Git fixture changed during the migration")
 
     manifest = {

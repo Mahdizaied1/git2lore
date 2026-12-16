@@ -15,6 +15,7 @@ def require_cli_version(cli):
 def cli_events(cli, repository, *command):
     result = subprocess.run(
         [str(cli), "--repository", str(repository), "--offline", "--json", *command],
+        cwd=repository,
         capture_output=True,
         encoding="utf-8",
         timeout=60,

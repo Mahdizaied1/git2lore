@@ -50,3 +50,19 @@ $phaseRun = Join-Path ([IO.Path]::GetTempPath()) ('git2lore-linear-' + [guid]::N
 `migrate_fixture.py` requires a new directory and creates both `git` and `lore` inside it. It reads committed Git objects using `rev-list`, `ls-tree` and `cat-file`. The synthetic history adds files, edits a binary file, adds and edits a UTF-8 path, keeps a CRLF file unchanged and removes a file. The three Git commit IDs repeat across runs. The output `mapping.json` maps them to this run's Lore hashes and records a per-run fingerprint of the source Git directory, including its worktree and `.git` contents, checked before and after migration.
 
 The writer stores the complete UTF-8 message in `message`, the Git committer's epoch milliseconds in `timestamp`, and `Name <email>` identities in `created-by` and `committed-by`. It stores the original commit ID and complete UTF-8 Git author/committer headers in `git-commit`, `git-author` and `git-committer`. The original author date and both UTC offsets are in those custom metadata fields.
+
+## Independent verification
+
+```powershell
+$report = Join-Path $phaseRun 'verification.json'
+& $probePy -B experiments/phase0/verify_fixture.py --lore $probeLore --run $phaseRun --report $report
+& $probePy -B experiments/phase0/test_phase0.py --lore $probeLore
+```
+
+The verifier works on a temporary copy of the closed Lore instance. It uses `lore revision history 4 --branch main` to discover the persisted chain and checks it against the branch tip. It then uses `revision info` to check parent IDs and typed metadata, `revision sync` to materialize each snapshot, and `file info --revision` to check the stored regular-file kind and mode. It derives expected content from Git blobs and expected metadata via Git's pretty printer. It cross-checks the mapping after discovering the revisions and compares fingerprints to confirm both original repositories stayed unchanged during readback.
+
+The JSON report records parent IDs, metadata comparisons, missing and extra paths, and the Git and Lore SHA-256 digest and mode for each compared file. The verifier exits with status 0 for a match and status 1 for a failed comparison, and requires a fresh report path. The positive test exercises the complete pipeline. The negative test builds a separate Lore instance with incorrect committed bytes and a different message, then supplies a wrong mapping entry and checks that the verifier detects all three mismatches.
+
+**Result: GO for owner review of a linear-history MVP.** On the pinned Windows x64 toolchain, all three synthetic revisions matched. The snapshots contained 3, 4 and 3 regular files, respectively. Each revision matched all eight checked metadata entries, including its origin branch, and the parent chain and commit ID mapping matched. Both integration tests passed.
+
+The evidence covers local offline revisions, ordinary Git `100644` files, one nested directory, a UTF-8 filename, UTF-8 metadata and exact binary payloads. Executable files, symlinks, submodules, Git LFS, merges, empty commits, arbitrary filename or message encodings, authenticated remotes, and other platforms still need their own investigations. Lore's native timestamp represents the Git committer instant. The author instant and both original offsets are retrievable from the custom Git metadata. Lore revision hashes vary across independently generated repositories and are recorded per run.
