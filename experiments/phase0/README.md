@@ -39,3 +39,14 @@ Verified with Windows x64 build 26300, PowerShell 7.7.0, Git 2.44.0.windows.1, C
 5. After close and shutdown, run `lore --offline --json revision info <hash>` to read metadata and `lore --offline --json revision sync <hash>` to materialize bytes. The smoke test checks that the file did not exist before sync.
 
 The installed wheel exposes these methods on `lore.Lore` and equivalent wrappers under `lore.native`. It also exposes batch tree modify and delete methods. The tagged C header and implementation describe the released commit contract, including typed metadata, the branch key and timestamp stamping. The May proposal's signature still shows a branch argument. [Python SDK](https://github.com/EpicGames/lore-python) · [Tagged C header](https://github.com/EpicGames/lore/blob/v0.16.0/lore-capi/lore.h) · [Tagged commit implementation](https://github.com/EpicGames/lore/blob/v0.16.0/lore/src/revision_tree/commit.rs) · [Revision API proposal](https://github.com/EpicGames/lore/blob/v0.16.0/docs/proposals/2026-05-14-low-level-revision-api.md)
+
+## Three-commit fixture
+
+```powershell
+$phaseRun = Join-Path ([IO.Path]::GetTempPath()) ('git2lore-linear-' + [guid]::NewGuid().ToString('N'))
+& $probePy -B experiments/phase0/migrate_fixture.py --output $phaseRun
+```
+
+`migrate_fixture.py` requires a new directory and creates both `git` and `lore` inside it. It reads committed Git objects using `rev-list`, `ls-tree` and `cat-file`. The synthetic history adds files, edits a binary file, adds and edits a UTF-8 path, keeps a CRLF file unchanged and removes a file. The three Git commit IDs repeat across runs. The output `mapping.json` maps them to this run's Lore hashes and records a per-run fingerprint of the source Git directory, including its worktree and `.git` contents, checked before and after migration.
+
+The writer stores the complete UTF-8 message in `message`, the Git committer's epoch milliseconds in `timestamp`, and `Name <email>` identities in `created-by` and `committed-by`. It stores the original commit ID and complete UTF-8 Git author/committer headers in `git-commit`, `git-author` and `git-committer`. The original author date and both UTC offsets are in those custom metadata fields.

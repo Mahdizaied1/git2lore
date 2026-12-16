@@ -1,0 +1,170 @@
+"""Write the Phase 0 fixture snapshots through the Lore revision-tree SDK."""
+
+from contextlib import contextmanager
+from importlib.metadata import version
+from pathlib import PurePosixPath
+
+from lore import Lore, native
+from lore.types import LoreMetadata, LoreRevisionTree
+from lore.types.args import (
+    LoreBranchInfoArgs,
+    LoreGlobalArgs,
+    LoreRepositoryCreateArgs,
+    LoreRevisionTreeAddArgs,
+    LoreRevisionTreeAddEntry,
+    LoreRevisionTreeCloseArgs,
+    LoreRevisionTreeCommitArgs,
+    LoreRevisionTreeDeleteArgs,
+    LoreRevisionTreeDeleteEntry,
+    LoreRevisionTreeLoadArgs,
+    LoreRevisionTreeMetadataSetArgs,
+    LoreRevisionTreeMetadataSetEntry,
+    LoreRevisionTreeModifyArgs,
+    LoreRevisionTreeModifyEntry,
+    LoreRevisionTreeResolvePathArgs,
+    LoreStorageCloseArgs,
+    LoreStorageOpenArgs,
+    LoreStoragePutArgs,
+    LoreStoragePutItem,
+)
+from lore.types.enums import LoreEventTag, LoreNodeType
+
+from lore_cli import LORE_BUILD
+
+SDK_VERSION = "0.16.0"
+
+
+def require_sdk_version():
+    observed = version("lore-vcs"), native.lore_version()
+    if observed != (SDK_VERSION, LORE_BUILD):
+        raise RuntimeError(f"Expected SDK {SDK_VERSION} and library build {LORE_BUILD}, got {observed}")
+
+
+def one_event(operation, tag):
+    events = operation.filter_by_type([tag]).collect()
+    if len(events) != 1:
+        raise RuntimeError(f"Expected one {tag.name} event, got {len(events)}")
+    return events[0]
+
+
+@contextmanager
+def open_tree(settings, repository):
+    store = one_event(
+        Lore.storage_open(settings, LoreStorageOpenArgs(repository_path=str(repository.path))),
+        LoreEventTag.STORAGE_OPENED,
+    ).handle_id
+    try:
+        loaded = one_event(
+            Lore.revision_tree_load(settings, LoreRevisionTreeLoadArgs(store=store, repository=repository.id)),
+            LoreEventTag.REVISION_TREE_LOADED,
+        )
+        tree = LoreRevisionTree(loaded.handle_id)
+        try:
+            yield store, tree
+        finally:
+            Lore.revision_tree_close(settings, LoreRevisionTreeCloseArgs(handle=tree)).wait()
+    finally:
+        Lore.storage_close(settings, LoreStorageCloseArgs(handle=store)).wait()
+
+
+def resolve_node(settings, tree, path):
+    return one_event(
+        Lore.revision_tree_resolve_path(settings, LoreRevisionTreeResolvePathArgs(handle=tree, path=path)),
+        LoreEventTag.REVISION_TREE_RESOLVE_PATH_COMPLETE,
+    ).node_id
+
+
+def store_blob(settings, store, repository_id, payload):
+    stored = one_event(
+        Lore.storage_put(
+            settings,
+            LoreStoragePutArgs(handle=store, items=[LoreStoragePutItem(partition=repository_id, data=payload)]),
+        ),
+        LoreEventTag.STORAGE_PUT_ITEM_COMPLETE,
+    )
+    if not stored.stored_local:
+        raise RuntimeError(f"Lore did not persist a fixture blob locally: {stored.error}")
+    return stored.address
+
+
+def update_tree(settings, tree, store, repository_id, previous, current):
+    """Paths map to bytes for regular files and None for directories."""
+    removed = previous.keys() - current.keys()
+    deletes = [
+        LoreRevisionTreeDeleteEntry(node_id=resolve_node(settings, tree, path.as_posix()))
+        for path in sorted(removed)
+        if not removed.intersection(path.parents)
+    ]
+    if deletes:
+        Lore.revision_tree_delete(settings, LoreRevisionTreeDeleteArgs(handle=tree, entries=deletes)).wait()
+
+    for path in sorted(current.keys() - previous.keys()):
+        payload = current[path]
+        parent = "" if path.parent == PurePosixPath(".") else path.parent.as_posix()
+        node = LoreRevisionTreeAddEntry(
+            parent_node_id=resolve_node(settings, tree, parent), name=path.name, kind=LoreNodeType.DIRECTORY,
+        )
+        if payload is not None:
+            node = LoreRevisionTreeAddEntry(
+                parent_node_id=node.parent_node_id, name=path.name, kind=LoreNodeType.FILE,
+                mode=0o644, size=len(payload), address=store_blob(settings, store, repository_id, payload),
+            )
+        Lore.revision_tree_add(settings, LoreRevisionTreeAddArgs(handle=tree, entries=[node])).wait()
+
+    edits = []
+    for path in sorted(previous.keys() & current.keys()):
+        payload = current[path]
+        if previous[path] == payload:
+            continue
+        if previous[path] is None or payload is None:
+            raise RuntimeError(f"Fixture path changed node type: {path}")
+        edits.append(LoreRevisionTreeModifyEntry(
+            node_id=resolve_node(settings, tree, path.as_posix()), mode=0o644, size=len(payload),
+            address=store_blob(settings, store, repository_id, payload),
+        ))
+    if edits:
+        Lore.revision_tree_modify(settings, LoreRevisionTreeModifyArgs(handle=tree, entries=edits)).wait()
+
+
+def commit_tree(settings, tree, metadata, branch_id):
+    entries = []
+    if branch_id is not None:
+        entries.append(LoreRevisionTreeMetadataSetEntry(key="branch", value=LoreMetadata.from_context(branch_id)))
+    for key, value in metadata.items():
+        typed = LoreMetadata.from_numeric(value) if isinstance(value, int) else LoreMetadata.from_string(value)
+        entries.append(LoreRevisionTreeMetadataSetEntry(key=key, value=typed))
+    Lore.revision_tree_metadata_set(
+        settings, LoreRevisionTreeMetadataSetArgs(handle=tree, entries=entries)
+    ).wait()
+    committed = one_event(
+        Lore.revision_tree_commit(settings, LoreRevisionTreeCommitArgs(handle=tree)),
+        LoreEventTag.REVISION_TREE_COMMIT_COMPLETE,
+    )
+    if not any(committed.revision_hash):
+        raise RuntimeError("Lore tree commit returned the zero hash")
+    return committed.revision_hash.hex()
+
+
+def write_revisions(repository, revisions):
+    """Write fixture (snapshot, metadata) pairs into a new offline repository."""
+    require_sdk_version()
+    repository.mkdir()
+    settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True)
+    try:
+        created = one_event(
+            Lore.repository_create(settings, LoreRepositoryCreateArgs(repository_url="git2lore-fixture")),
+            LoreEventTag.REPOSITORY_CREATE,
+        )
+        branch = one_event(
+            Lore.branch_info(settings, LoreBranchInfoArgs(branch="main")), LoreEventTag.BRANCH_INFO
+        )
+        hashes = []
+        previous = {}
+        with open_tree(settings, created) as (store, tree):
+            for snapshot, metadata in revisions:
+                update_tree(settings, tree, store, created.id, previous, snapshot)
+                hashes.append(commit_tree(settings, tree, metadata, branch.id if not hashes else None))
+                previous = snapshot
+        return hashes
+    finally:
+        Lore.shutdown()
