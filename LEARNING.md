@@ -1,8 +1,6 @@
-# Learn by building
+# git2lore study guide
 
-The goal is to be able to explain, debug and maintain git2lore while delivering a small, independently verified MVP. The owner accepted Phase 0 as a feasibility experiment and authorized Phase 1 to begin with read-only Git preflight. Concepts are taught alongside the task that uses them.
-
-For each task, explain the relevant concepts and decisions, show a practical repository example, and discuss the proposed implementation. Build the agreed component in small increments. Walk through the important code, tests and debugging steps. Check understanding and address gaps before moving to the next major component. Use disposable fixtures for exercises and checkpoint both progress and open learning questions. [Phase 0 setup and commands](experiments/phase0/README.md)
+Use this guide to explain, debug and maintain the completed components. Autonomous Development Mode keeps the guide current as algorithms and tests land. Exercises use disposable fixtures. [Phase 0 setup and commands](experiments/phase0/README.md)
 
 ## Reference roadmap
 
@@ -78,8 +76,6 @@ The test creates an executable `stable.txt` in one commit and restores the regul
 1. Why can preflight reject a history even when the tip contains only supported file modes?
 2. What does a successful plan establish about the Git history? What would independent verification still need to establish after a migration?
 
-## Teaching handoff
+## Suggested starting point
 
-- **Covered so far** The Git object lab and read-only preflight are available. The owner has approved and received the first implementation slice. Owner exercise observations and comprehension answers are pending.
-- **Resume here** Review the two preflight walkthrough questions with the owner. Connect their answers to the historical-mode test. Then discuss the next P1-01 component and explain the snapshot, metadata and byte checks it would need before writing to Lore.
-- **Learning progress** Track demonstrated understanding and open questions at each component checkpoint. The long-term goal is for the owner to trace a run and diagnose a verification failure.
+Start with the Git object lab and use the historical-mode test to connect object traversal to production preflight. For current engineering progress, see [STATE.md](STATE.md).
