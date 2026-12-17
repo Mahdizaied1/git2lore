@@ -55,6 +55,43 @@ class MigrationTest(unittest.TestCase):
         git(self.source, "add", "--all")
         return git(self.source, "write-tree").decode("ascii").strip()
 
+    def interrupt_after_flush(self, count, all_branches=False):
+        script = """
+import os
+import sys
+from pathlib import Path
+from git2lore import lore_writer
+from git2lore.migrate import migrate
+
+original = lore_writer.flush_store
+remaining = int(sys.argv[3])
+
+def interrupted(settings, store):
+    global remaining
+    original(settings, store)
+    remaining -= 1
+    if remaining == 0:
+        os._exit(83)
+
+lore_writer.flush_store = interrupted
+migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] == 'True')
+"""
+        process = subprocess.run(
+            [sys.executable, "-B", "-c", script, str(self.source), str(self.output), str(count), str(all_branches)],
+            cwd=ROOT, capture_output=True, encoding="utf-8", timeout=90,
+        )
+        self.assertEqual(process.returncode, 83, process.stderr)
+        self.assertTrue((self.output / "plan.json").exists())
+        self.assertFalse((self.output / "mapping.json").exists())
+
+    def lore(self, *command):
+        result = subprocess.run(
+            [LORE_CLI, "--offline", "--json", "--repository", str(self.output / "lore"), *command],
+            capture_output=True, encoding="utf-8", timeout=30,
+        )
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        return [json.loads(line) for line in result.stdout.splitlines()]
+
     def test_migrates_and_verifies_exact_content_with_deleted_directory_and_empty_file(self):
         (self.source / "transient").mkdir()
         (self.source / "transient" / "remove.txt").write_bytes(b"temporary")
@@ -200,7 +237,8 @@ class MigrationTest(unittest.TestCase):
         git(self.source, "update-ref", "refs/heads/alias", feature)
         before = directory_fingerprint(self.source)
 
-        migration = self.command("migrate", "--all-branches")
+        self.interrupt_after_flush(5, all_branches=True)
+        migration = self.command("migrate", "--all-branches", "--resume", "--lore", LORE_CLI)
         self.assertEqual(migration.returncode, 0, migration.stderr)
         mapping = json.loads(migration.stdout)
         self.assertEqual(mapping["branches"]["main"]["git"], last)
@@ -214,6 +252,44 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(len(json.loads(verification.stdout)["revisions"]), 8)
         self.assertEqual(directory_fingerprint(self.source), before)
         self.assertEqual(directory_fingerprint(self.output), lore_before)
+
+    def test_resumes_abruptly_stopped_write_and_retains_checkpointed_revision(self):
+        source_before = directory_fingerprint(self.source)
+        self.interrupt_after_flush(1)
+        events = self.lore("revision", "history", "2", "--branch", "main")
+        persisted = [event["data"]["revision"] for event in events if event["tagName"] == "revisionHistoryEntry"]
+        self.assertEqual(len(persisted), 1)
+
+        before = directory_fingerprint(self.output)
+        mismatch = self.command("migrate", "--resume", "--lore", LORE_CLI, "--tip", "HEAD~1")
+        self.assertEqual(mismatch.returncode, 1)
+        self.assertIn("differs from plan.json", mismatch.stderr)
+        self.assertEqual(directory_fingerprint(self.output), before)
+
+        resumed = self.command("migrate", "--resume", "--lore", LORE_CLI)
+        self.assertEqual(resumed.returncode, 0, resumed.stdout + resumed.stderr)
+        revisions = json.loads(resumed.stdout)["revisions"]
+        self.assertEqual(revisions[0]["lore"], persisted[0])
+        self.assertEqual([entry["git"] for entry in revisions], commit_ids(self.source))
+        report = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+
+        completed = directory_fingerprint(self.output)
+        retry = self.command("migrate", "--resume", "--lore", LORE_CLI)
+        self.assertEqual(retry.returncode, 0, retry.stdout + retry.stderr)
+        self.assertEqual(json.loads(retry.stdout), json.loads(resumed.stdout))
+        self.assertEqual(directory_fingerprint(self.output), completed)
+        self.assertEqual(directory_fingerprint(self.source), source_before)
+
+    def test_rejects_unexpected_branch_on_resume(self):
+        self.interrupt_after_flush(1)
+        self.lore("revision", "sync", "main@LATEST")
+        self.lore("branch", "create", "unexpected")
+        before = directory_fingerprint(self.output)
+        result = self.command("migrate", "--resume", "--lore", LORE_CLI)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("branch names differ", result.stderr)
+        self.assertEqual(directory_fingerprint(self.output), before)
 
     def test_refuses_octopus_merge_before_output(self):
         base = commit_ids(self.source)[-1]

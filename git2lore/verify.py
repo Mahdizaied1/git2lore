@@ -132,6 +132,46 @@ def compare_mapping(report, actual, expected, pointers):
         report["errors"].append("Mapping differs from independently discovered history")
 
 
+def discover_revisions(cli, repository, expected_commits, tips):
+    """Find the persisted Git identities by following native Lore parent hashes."""
+    pending = list(tips)
+    by_hash = {}
+    hashes = {}
+    while pending:
+        revision = pending.pop()
+        if revision == ZERO_HASH or revision in by_hash:
+            continue
+        info = cli_events(cli, repository, "revision", "info", revision)
+        (entry,) = event_data(info, "revisionInfo")
+        ids = [item["value"]["data"] for item in event_data(info, "metadata") if item["key"] == "git-commit"]
+        if (entry["revision"] != revision or len(ids) != 1
+                or ids[0] not in expected_commits or ids[0] in hashes):
+            raise ValueError(f"Unexpected or duplicate Git identity at Lore revision {revision}")
+        hashes[ids[0]] = revision
+        by_hash[revision] = entry, info
+        pending.extend(entry["parent"])
+    return hashes, by_hash
+
+
+def verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info):
+    git_digests = {}
+    pointers = {}
+    numbers = {}
+    for commit, parents in plan.parents.items():
+        if commit not in hashes:
+            continue
+        revision = hashes[commit]
+        entry, info = by_hash[revision]
+        number = max((numbers[parent] for parent in parents), default=0) + 1
+        numbers[commit] = number
+        lore_parents = [hashes[parent] for parent in parents] + [ZERO_HASH] * (2 - len(parents))
+        metadata = compare_metadata(report, cli, repository, source, commit, entry,
+                                    branch_info[plan.owners[commit]]["id"], (list(parents), lore_parents), number, info)
+        files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
+        report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
+    return pointers
+
+
 def verify_graph(source, selection, output, cli):
     plan = branch_plan(source, selection)
     report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
@@ -144,41 +184,18 @@ def verify_graph(source, selection, output, cli):
         if branch_info.keys() != plan.branches.keys() | set(plan.owners.values()):
             report["errors"].append("Lore branch names differ from the planned Git branches and internal lines")
             return report
-        pending = [branch_info[name]["latest"] for name in plan.branches]
-        by_hash = {}
-        hashes = {}
-        while pending:
-            revision = pending.pop()
-            if revision == ZERO_HASH or revision in by_hash:
-                continue
-            info = cli_events(cli, repository, "revision", "info", revision)
-            (entry,) = event_data(info, "revisionInfo")
-            ids = [item["value"]["data"] for item in event_data(info, "metadata") if item["key"] == "git-commit"]
-            if (entry["revision"] != revision or len(ids) != 1
-                    or ids[0] not in plan.parents or ids[0] in hashes):
-                report["errors"].append(f"Unexpected or duplicate Git identity at Lore revision {revision}")
-                return report
-            hashes[ids[0]] = revision
-            by_hash[revision] = entry, info
-            pending.extend(entry["parent"])
+        try:
+            hashes, by_hash = discover_revisions(cli, repository, plan.parents,
+                                                 (branch_info[name]["latest"] for name in plan.branches))
+        except ValueError as error:
+            report["errors"].append(str(error))
+            return report
         if hashes.keys() != plan.parents.keys():
             report["errors"].append("Lore branches do not reach the complete selected Git graph")
             return report
         if any(branch_info[name]["latest"] != hashes[tip] for name, tip in plan.branches.items()):
             report["errors"].append("A Lore branch tip differs from its Git branch tip")
-        git_digests = {}
-        pointers = {}
-        numbers = {}
-        for commit, parents in plan.parents.items():
-            revision = hashes[commit]
-            entry, info = by_hash[revision]
-            number = max((numbers[parent] for parent in parents), default=0) + 1
-            numbers[commit] = number
-            lore_parents = [hashes[parent] for parent in parents] + [ZERO_HASH] * (2 - len(parents))
-            metadata = compare_metadata(report, cli, repository, source, commit, entry,
-                                        branch_info[plan.owners[commit]]["id"], (list(parents), lore_parents), number, info)
-            files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
-            report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
+        pointers = verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info)
         compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers)
     if not report["errors"]:
         report["status"] = "pass"

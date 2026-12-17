@@ -12,7 +12,9 @@ Use Python 3.12 or newer, Git, and `lore-vcs==0.16.0`. Verification requires the
 & $probePy -B -m git2lore verify --source $source --tip main --output $run --lore $probeLore
 ```
 
-`$source` is the Git repository root and `$run` is a new path outside the source's worktrees and Git directories. Inspect the JSON from `preflight` before migration. Use the resolved commit ID in later runs to pin the same input. `migrate` creates `lore/` and writes `mapping.json` when it has completed. A failed write can leave an incomplete destination. The verifier uses a temporary copy of the Lore store and reports mismatches in JSON with exit status 1.
+`$source` is the Git repository root and `$run` is a new path outside the source's worktrees and Git directories. Inspect the JSON from `preflight` before migration. Use the resolved commit ID in later runs to pin the same input. `migrate` records `plan.json`, creates `lore/` and writes `mapping.json` when it has completed. The verifier uses a temporary copy of the Lore store and reports mismatches in JSON with exit status 1.
+
+To continue an interrupted migration, rerun `migrate` with the same inputs, `--resume`, and `--lore $probeLore`. Resume independently verifies the persisted prefix before appending and retains the existing Lore revision IDs. It refuses a changed plan or divergent Lore output. If interruption damaged the store during initialization or a storage write, keep the failed directory for diagnosis and use a fresh destination.
 
 The default mode supports complete linear histories, portable UTF-8 paths, ordinary `100644` files, binary contents and empty files. It stores Git authors, committers, messages, dates and original commit IDs. The Lore timestamp is the committer instant in milliseconds. Custom metadata retains both identities, original timestamps and UTC offsets.
 

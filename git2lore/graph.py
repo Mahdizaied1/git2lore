@@ -14,6 +14,11 @@ class BranchPlan:
     owners: dict[str, str]
 
 
+def linear_plan(tip, commits):
+    parents = {commit: tuple(commits[max(0, index - 1):index]) for index, commit in enumerate(commits)}
+    return BranchPlan(tip, {"main": tip}, parents, dict.fromkeys(commits, "main"))
+
+
 def local_branches(source):
     result = {}
     reserved = {"main"}

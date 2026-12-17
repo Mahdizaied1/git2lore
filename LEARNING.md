@@ -103,3 +103,7 @@ Run the `test_preserves_branches_alias_and_both_merge_parents` integration test.
 ## Git LFS
 
 A Git LFS pointer stores the SHA-256 and size of a payload. `lfs.py` parses canonical pointers, resolves the local content-addressed file and checks the actual bytes. The migration verifies the file again if it reads the payload later. Independent readback compares Lore bytes with the digest and size from the source pointer. Run the LFS integration tests to observe missing, corrupt, extended and valid pointers. [LFS implementation](git2lore/lfs.py) · [Git LFS specification](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)
+
+## Recovery and resume
+
+The plan fixes the source commit order, branch selections, Lore build and LFS identities before the first revision. Each Lore commit is flushed. Recovery walks persisted branch tips on a temporary copy, verifies the completed prefix, and opens the real store at the recorded parents for remaining commits. The writer lock belongs to the process and releases on termination. The abrupt-exit integration test stops after a flush and checks that resume retains the first Lore revision ID. [Recovery](git2lore/recovery.py) · [Migration](git2lore/migrate.py) · [Interruption test](tests/test_migration.py)

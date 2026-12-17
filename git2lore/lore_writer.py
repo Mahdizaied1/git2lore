@@ -3,6 +3,7 @@
 from contextlib import contextmanager
 from importlib.metadata import version
 from pathlib import PurePosixPath
+from types import SimpleNamespace
 
 from lore import Lore, native
 from lore.types import LoreAddress, LoreMetadata, LoreRevisionIdentifier, LoreRevisionTree
@@ -25,6 +26,7 @@ from lore.types.args import (
     LoreRevisionTreeModifyEntry,
     LoreRevisionTreeResolvePathArgs,
     LoreStorageCloseArgs,
+    LoreStorageFlushArgs,
     LoreStorageOpenArgs,
     LoreStoragePutArgs,
     LoreStoragePutItem,
@@ -197,17 +199,30 @@ def create_branch(settings, store, repository, name, parent):
     )
 
 
-def write_graph(repository, plan, snapshot, metadata, read_payload):
+def flush_store(settings, store):
+    Lore.storage_flush(settings, LoreStorageFlushArgs(handle=store)).wait()
+
+
+def write_graph(repository, plan, snapshot, metadata, read_payload, progress=None):
     """Commit each Git snapshot against its exact first and optional second parent."""
-    repository.mkdir()
-    settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True)
-    hashes = {}
+    settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True, sync_data=True)
     try:
-        created, main = create_repository(settings)
-        branch_ids = {"main": main.id}
-        branch_tips = {"main": None}
+        if progress is None:
+            repository.mkdir()
+            created, main = create_repository(settings)
+            branch_ids = {"main": main.id}
+            branch_tips = {"main": None}
+            hashes = {}
+        else:
+            created = SimpleNamespace(id=progress.repository_id, path=str(repository))
+            hashes = dict(progress.hashes)
+            source_ids = {revision: commit for commit, revision in hashes.items()}
+            branch_ids = {name: bytes.fromhex(branch["id"]) for name, branch in progress.branches.items()}
+            branch_tips = {name: source_ids.get(branch["latest"]) for name, branch in progress.branches.items()}
         with open_store(settings, created) as store:
             for commit, parents in plan.parents.items():
+                if commit in hashes:
+                    continue
                 name = plan.owners[commit]
                 parent = parents[0] if parents else None
                 first = bytes.fromhex(hashes[parent]) if parent else b""
@@ -222,6 +237,7 @@ def write_graph(repository, plan, snapshot, metadata, read_payload):
                     update_tree(settings, tree, store, created.id, previous, snapshot(commit), read_payload)
                     hashes[commit] = commit_tree(settings, tree, metadata(commit), branch_ids[name], second)
                 branch_tips[name] = commit
+                flush_store(settings, store)
             for name, tip in plan.branches.items():
                 if name not in branch_ids:
                     alias = create_branch(settings, store, created, name, bytes.fromhex(hashes[tip]))
@@ -229,6 +245,7 @@ def write_graph(repository, plan, snapshot, metadata, read_payload):
                         raise RuntimeError(f"Lore branch {name!r} did not retain its Git tip {tip}")
                 elif branch_tips[name] != tip:
                     raise RuntimeError(f"Lore branch {name!r} did not retain its Git tip {tip}")
+            flush_store(settings, store)
         return hashes
     finally:
         Lore.shutdown()

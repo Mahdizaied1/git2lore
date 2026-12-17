@@ -21,6 +21,8 @@ def main():
         tool.add_argument("--source", type=Path, required=True, help="Root of a Git repository")
         tool.add_argument("--tip", required=True, help="Git ref or commit to inspect")
     writer.add_argument("--output", type=Path, required=True, help="New migration output directory")
+    writer.add_argument("--resume", action="store_true", help="Verify and resume an existing migration")
+    writer.add_argument("--lore", type=Path, help="Path to the standalone Lore CLI when resuming")
     reader.add_argument("--output", type=Path, required=True, help="Directory produced by migrate")
     reader.add_argument("--lore", type=Path, required=True, help="Path to the pinned standalone Lore CLI")
     for tool in (writer, reader):
@@ -29,7 +31,8 @@ def main():
 
     try:
         if args.command == "migrate":
-            plan = migrate(args.source, args.tip, args.output, all_branches=args.all_branches)
+            plan = migrate(args.source, args.tip, args.output, all_branches=args.all_branches,
+                           resume=args.resume, cli=args.lore)
         elif args.command == "verify":
             plan = verify(args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
                           all_branches=args.all_branches)
