@@ -63,7 +63,7 @@ py -3.12 -B -m git2lore preflight --source $lessonRepo --tip refs/heads/main
 py -3.12 -B -m git2lore preflight --source $lessonRepo --tip 'HEAD~1'
 ```
 
-The first command prints a JSON plan with three commit IDs and the second prints two. `check_tree()` reads each commit's NUL-delimited tree listing from `git ls-tree -r -t -z`. It accepts `040000` trees and `100644` regular-file blobs with UTF-8 paths. A rejection exits with status 1 and a diagnostic on stderr. The snapshot and metadata reader, blob and LFS checks, and Lore writing and verification are separate work for later increments. [Tree checks](git2lore/preflight.py) · [Phase 0 fixture reader](experiments/phase0/git_fixture.py)
+The first command prints a JSON plan with three commit IDs and the second prints two. `tree_entries()` reads each commit's NUL-delimited tree listing from `git ls-tree -r -t -z`. It accepts `040000` trees and `100644` regular-file blobs with UTF-8 paths. A rejection exits with status 1 and a diagnostic on stderr. [Tree checks](git2lore/preflight.py) · [Phase 0 fixture reader](experiments/phase0/git_fixture.py)
 
 The historical executable-mode test gives you a focused debugging example.
 
@@ -75,6 +75,20 @@ The test creates an executable `stable.txt` in one commit and restores the regul
 
 1. Why can preflight reject a history even when the tip contains only supported file modes?
 2. What does a successful plan establish about the Git history? What would independent verification still need to establish after a migration?
+
+## Linear migration and independent readback
+
+`inspect_source()` validates every selected snapshot and raw metadata record. `migrate()` reserves a new destination outside the source's worktrees and Git directories, then feeds snapshots and metadata to the Phase 0 writer. The writer compares path maps, retrieves changed blobs by Git object ID, and uses Lore's zero address for empty files. It emits the mapping after all revisions commit. [Source validation](git2lore/git_source.py) · [Migration](git2lore/migrate.py) · [Lore writer](git2lore/lore_writer.py)
+
+`verify()` discovers persisted history via the standalone Lore CLI inside a temporary store copy. It compares the discovered parent chain and mapping, Git pretty-printed metadata, file digests, modes and path sets. Use the report to locate a failing revision and path. The negative production test supplies a same-length Git history with a different final message and file. [Verifier](git2lore/verify.py) · [Production integration tests](tests/test_migration.py)
+
+After the fixture lab, run from the checkout with the pinned SDK and CLI configured in the [Phase 0 setup](experiments/phase0/README.md#windows-x64-setup).
+
+```powershell
+$run = Join-Path ([IO.Path]::GetTempPath()) ('git2lore-mvp-' + [guid]::NewGuid().ToString('N'))
+& $probePy -B -m git2lore migrate --source $lessonRepo --tip main --output $run
+& $probePy -B -m git2lore verify --source $lessonRepo --tip main --output $run --lore $probeLore
+```
 
 ## Suggested starting point
 

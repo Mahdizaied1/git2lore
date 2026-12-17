@@ -1,0 +1,152 @@
+"""Compare committed Git state against independent Lore CLI readback."""
+
+import hashlib
+import json
+import shutil
+from pathlib import Path, PurePosixPath
+from tempfile import TemporaryDirectory
+
+from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
+from .preflight import linear_history, read_git, resolve_tip, tree_entries
+
+ZERO_HASH = "0" * 64
+
+
+def git_details(source, commit):
+    # Git's pretty printer provides a separate metadata path from the writer's header parser.
+    fields = "%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%ce%x00%ct%x00%ci%x00%B"
+    raw = read_git(source, "show", "--no-patch", "--no-notes", "--encoding=UTF-8", f"--format=format:{fields}", commit)
+    parents, an, ae, at, ai, cn, ce, ct, ci, message = raw.decode("utf-8").split("\0", 9)
+    author, committer = f"{an} <{ae}>", f"{cn} <{ce}>"
+    return parents.split(), {
+        "message": message,
+        "timestamp": int(ct) * 1000,
+        "created-by": author,
+        "committed-by": committer,
+        "git-commit": commit,
+        "git-author": f"{author} {at} {ai.rsplit(' ', 1)[-1]}",
+        "git-committer": f"{committer} {ct} {ci.rsplit(' ', 1)[-1]}",
+    }
+
+
+def materialized_paths(repository):
+    paths = {}
+    for item in repository.iterdir():
+        if item.name == ".lore":
+            continue
+        for path in (item, *item.rglob("*")):
+            kind = "link" if path.is_symlink() else "tree" if path.is_dir() else "file"
+            paths[path.relative_to(repository).as_posix()] = kind
+    return paths
+
+
+def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number):
+    git_parents, expected = git_details(source, commit)
+    revision = entry["revision"]
+    if (git_parents, entry["parent"]) != parents or entry["revisionNumber"] != number:
+        report["errors"].append(f"Revision {number}: unexpected parent chain or revision number")
+    info = cli_events(cli, repository, "revision", "info", revision)
+    summaries = event_data(info, "revisionInfo")
+    if len(summaries) != 1 or any(summaries[0].get(key) != entry[key] for key in entry):
+        report["errors"].append(f"Revision {number}: Lore history and revision info disagree")
+    records = event_data(info, "metadata")
+    observed = {record["key"]: record["value"] for record in records}
+    expected = {
+        key: {"tagName": "numeric" if isinstance(value, int) else "string", "data": value}
+        for key, value in expected.items()
+    }
+    expected["branch"] = {"tagName": "context", "data": branch}
+    mismatched = sorted(key for key, value in expected.items() if observed.get(key) != value)
+    if mismatched or len(observed) != len(records):
+        report["errors"].append(f"Revision {number}: metadata mismatch or duplicate keys {mismatched}")
+    return mismatched
+
+
+def lore_file_info(cli, repository, revision, paths):
+    result = {}
+    # Bound argv for Windows when a snapshot has many or long paths.
+    pending, characters = [], 0
+    for path in paths:
+        pending.append(path)
+        characters += len(path) + 3
+        if characters >= 4096:
+            events = cli_events(cli, repository, "file", "info", "--revision", revision, "--", *pending)
+            result.update((event["path"], event) for event in event_data(events, "fileInfo"))
+            pending, characters = [], 0
+    if pending:
+        events = cli_events(cli, repository, "file", "info", "--revision", revision, "--", *pending)
+        result.update((event["path"], event) for event in event_data(events, "fileInfo"))
+    return result
+
+
+def compare_files(report, cli, repository, source, commit, revision, git_digests, number):
+    sync = cli_events(cli, repository, "revision", "sync", revision)
+    targets = event_data(sync, "revisionSyncTarget")
+    if len(targets) != 1 or targets[0].get("targetRevision") != revision:
+        report["errors"].append(f"Revision {number}: sync did not select the requested revision")
+    expected = dict(tree_entries(source, commit))
+    seen = materialized_paths(repository)
+    missing = sorted(expected.keys() - seen.keys())
+    extra = sorted(seen.keys() - expected.keys())
+    if missing or extra:
+        report["errors"].append(f"Revision {number}: materialized paths differ")
+    paths = sorted(path for path, oid in expected.items() if oid is not None and seen.get(path) == "file")
+    info = lore_file_info(cli, repository, revision, paths)
+    mismatched = []
+    for path, oid in expected.items():
+        if path not in seen:
+            continue
+        if oid is None:
+            if seen[path] != "tree":
+                mismatched.append(path)
+            continue
+        if seen[path] != "file" or info.get(path, {}).get("mode") != 0o644:
+            mismatched.append(path)
+            continue
+        if oid not in git_digests:
+            git_digests[oid] = hashlib.sha256(read_git(source, "cat-file", "blob", oid)).digest()
+        with (repository / PurePosixPath(path)).open("rb") as actual:
+            if hashlib.file_digest(actual, "sha256").digest() != git_digests[oid]:
+                mismatched.append(path)
+    if mismatched:
+        report["errors"].append(f"Revision {number}: file bytes, kind or mode differ")
+    return {"files_checked": len(paths), "missing_paths": missing, "extra_paths": extra, "mismatched_paths": sorted(mismatched)}
+
+
+def verify(source, selection, output, cli):
+    require_cli_version(cli)
+    tip = resolve_tip(source, selection)
+    commits = linear_history(source, tip)
+    manifest = json.loads((output / "mapping.json").read_text(encoding="utf-8"))
+    report = {"status": "fail", "tip": tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
+
+    with TemporaryDirectory(prefix="git2lore-verify-") as temporary:
+        repository = Path(temporary)
+        shutil.copytree(output / "lore" / ".lore", repository / ".lore")
+        (branch,) = event_data(cli_events(cli, repository, "branch", "info", "main"), "branchInfo")
+        history = cli_events(cli, repository, "revision", "history", str(len(commits) + 1), "--branch", "main")
+        entries = event_data(history, "revisionHistoryEntry")[::-1]
+        hashes = [entry["revision"] for entry in entries]
+        if not hashes or branch["latest"] != hashes[-1] or len(hashes) != len(commits) or len(set(hashes)) != len(hashes):
+            report["errors"].append("Lore branch tip or history length differs from the selected Git history")
+            return report
+
+        expected = {
+            "format": 1, "tip": tip,
+            "revisions": [{"git": git, "lore": lore} for git, lore in zip(commits, hashes, strict=True)],
+        }
+        if manifest != expected:
+            report["errors"].append("Mapping differs from independently discovered history")
+
+        git_digests = {}
+        for index, (commit, entry) in enumerate(zip(commits, entries, strict=True)):
+            number = index + 1
+            revision = entry["revision"]
+            parents = (commits[max(0, index - 1):index], [hashes[index - 1] if index else ZERO_HASH, ZERO_HASH])
+            metadata = compare_metadata(report, cli, repository, source, commit, entry, branch["id"], parents, number)
+            files = compare_files(report, cli, repository, source, commit, revision, git_digests, number)
+            report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
+
+    if not report["errors"]:
+        report["status"] = "pass"
+    return report

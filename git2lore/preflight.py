@@ -11,14 +11,14 @@ class PreflightError(Exception):
     """The selected Git history could not be inspected or failed a check."""
 
 
-def read_git(source, *args):
+def read_git(source, *args, payload=None):
     # Avoid repo overrides from the invoking shell and prohibit fetching missing objects.
     environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     command = ["git", "--no-replace-objects", "-C", str(source), *args]
     operation = " ".join(args)
     try:
-        result = subprocess.run(command, capture_output=True, env=environment, timeout=60)
+        result = subprocess.run(command, input=payload, capture_output=True, env=environment, timeout=60)
     except FileNotFoundError as error:
         raise PreflightError("Git was not found on PATH") from error
     except subprocess.TimeoutExpired as error:
@@ -48,22 +48,27 @@ def linear_history(source, tip):
     return list(reversed(history))
 
 
-def check_tree(source, commit):
+def tree_entries(source, commit):
     entries = read_git(source, "ls-tree", "-r", "-t", "-z", commit)
+    seen = set()
     for entry in entries.split(b"\0")[:-1]:
         attributes, path = entry.split(b"\t", 1)
-        mode, kind, _object_id = attributes.split()
+        mode, kind, object_id = attributes.split()
         try:
             name = path.decode("utf-8")
         except UnicodeDecodeError as error:
             raise PreflightError(f"Commit {commit} contains a path outside UTF-8: {path!r}") from error
+        if name in seen or any(part in {"", ".", ".."} for part in name.split("/")):
+            raise PreflightError(f"Commit {commit} contains an unsafe or duplicate Git path: {name!r}")
+        seen.add(name)
         if (mode, kind) not in SUPPORTED_ENTRIES:
             description = attributes.decode("ascii").rsplit(" ", 1)[0]
             raise PreflightError(f"Commit {commit} contains unsupported Git mode/type {description} at {name!r}")
+        yield name, None if kind == b"tree" else object_id.decode("ascii")
 
 
-def preflight(source: Path, selection: str):
-    """Return the resolved tip and the commit IDs in oldest-to-newest order."""
+def resolve_tip(source: Path, selection: str):
+    """Resolve a complete repository's selection to a Git commit ID."""
     source = source.resolve()
     is_bare, is_shallow = read_git(
         source, "rev-parse", "--is-bare-repository", "--is-shallow-repository"
@@ -80,8 +85,14 @@ def preflight(source: Path, selection: str):
         raise PreflightError("Git grafts can override commit parents. Use a repository without info/grafts")
 
     resolved = read_git(source, "rev-parse", "--verify", "--end-of-options", f"{selection}^{{commit}}")
-    tip = resolved.decode("ascii").strip()
+    return resolved.decode("ascii").strip()
+
+
+def preflight(source: Path, selection: str):
+    """Return the resolved tip and the commit IDs in oldest-to-newest order."""
+    tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
     for commit in commits:
-        check_tree(source, commit)
+        for _ in tree_entries(source, commit):
+            pass
     return {"tip": tip, "commits": commits}

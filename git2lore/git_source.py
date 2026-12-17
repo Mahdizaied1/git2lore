@@ -1,0 +1,143 @@
+"""Read and validate committed Git snapshots before any Lore writes."""
+
+import io
+import re
+import unicodedata
+from pathlib import PurePosixPath
+
+from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
+
+LFS_PREFIXES = (b"version https://git-lfs.github.com/spec/v1", b"version https://hawser.github.com/spec/v1")
+MAX_LFS_POINTER_BYTES = 1024
+MAX_GIT_METADATA_BYTES = 512 * 1024
+INVALID_PATH_CHARS = frozenset('<>:"\\|?*')
+RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
+    f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "123456789¹²³"
+}
+IDENTITY = re.compile(r"(.+ <[^<>]*>) (\d+) ([+-][0-9]{4})", re.ASCII)
+
+
+def read_snapshot(source, commit):
+    return {PurePosixPath(name): oid for name, oid in tree_entries(source, commit)}
+
+
+def read_metadata(source, commit):
+    raw = read_git(source, "cat-file", "commit", commit)
+    if len(raw) > MAX_GIT_METADATA_BYTES or b"\0" in raw:
+        raise PreflightError(f"Commit {commit} has oversized metadata or contains a NUL byte")
+    try:
+        headers, message = raw.decode("utf-8").split("\n\n", 1)
+    except ValueError as error:
+        raise PreflightError(f"Commit {commit} lacks UTF-8 metadata or a message separator") from error
+
+    fields = {}
+    for header in headers.split("\n"):
+        key, _, value = header.partition(" ")
+        if key == "parent":
+            continue
+        if key not in {"tree", "author", "committer"} or key in fields:
+            raise PreflightError(f"Commit {commit} contains an unsupported or duplicate Git header {key!r}")
+        fields[key] = value
+
+    author = IDENTITY.fullmatch(fields.get("author", ""))
+    committer = IDENTITY.fullmatch(fields.get("committer", ""))
+    if author is None or committer is None:
+        raise PreflightError(f"Commit {commit} has an unsupported author or committer header")
+    seconds = committer[2]
+    if len(seconds) > 16 or not 0 < int(seconds) * 1000 < 2**63:
+        raise PreflightError(f"Commit {commit} has a committer timestamp outside the supported range")
+
+    return {
+        "message": message,
+        "timestamp": int(seconds) * 1000,
+        "created-by": author[1],
+        "committed-by": committer[1],
+        "git-commit": commit,
+        "git-author": fields["author"],
+        "git-committer": fields["committer"],
+    }
+
+
+def portable_paths(snapshot, commit):
+    paths = {}
+    for path in snapshot:
+        name = path.name
+        key = unicodedata.normalize("NFC", path.as_posix()).casefold()
+        if (name.endswith((".", " ")) or name.casefold() in {".git", ".lore"}
+                or name.split(".", 1)[0].rstrip().upper() in RESERVED_NAMES
+                or any(char in INVALID_PATH_CHARS or ord(char) < 32 for char in name)):
+            raise PreflightError(f"Commit {commit} contains an unsupported path {path.as_posix()!r}")
+        if key in paths and paths[key] != path:
+            raise PreflightError(f"Commit {commit} contains colliding paths {paths[key]} and {path}")
+        paths[key] = path
+    return paths
+
+
+def validate_transition(commit, previous, current, previous_paths, paths):
+    for path in previous.keys() & current.keys():
+        if (previous[path] is None) != (current[path] is None):
+            raise PreflightError(f"Commit {commit} changes {path} between a directory and a file")
+    for key in previous_paths.keys() & paths.keys():
+        if previous_paths[key] != paths[key]:
+            raise PreflightError(f"Commit {commit} changes only the case or normalization of {paths[key]}")
+
+
+def object_sizes(source, objects):
+    request = ("\n".join(objects) + "\n").encode("ascii")
+    info = read_git(source, "cat-file", "--batch-check", payload=request).decode("ascii").splitlines()
+    for oid, record in zip(objects, info, strict=True):
+        parts = record.split()
+        if len(parts) != 3 or parts[:2] != [oid, "blob"]:
+            raise PreflightError(f"Git blob {oid} is missing or unreadable")
+        yield oid, int(parts[2])
+
+
+def validate_blob_batch(source, objects):
+    small = [(oid, size) for oid, size in object_sizes(source, objects) if size <= MAX_LFS_POINTER_BYTES]
+    if not small:
+        return
+    request = ("\n".join(oid for oid, _ in small) + "\n").encode("ascii")
+    response = io.BytesIO(read_git(source, "cat-file", "--batch", payload=request))
+    for oid, size in small:
+        header = f"{oid} blob {size}\n".encode("ascii")
+        if response.readline() != header:
+            raise PreflightError(f"Git blob {oid} is missing or unreadable")
+        data = response.read(size)
+        if len(data) != size or response.read(1) != b"\n":
+            raise PreflightError(f"Git returned an incomplete blob {oid}")
+        if data.startswith(LFS_PREFIXES):
+            raise PreflightError(f"Git blob {oid} contains a Git LFS pointer. LFS import is not yet supported")
+
+
+def validate_blobs(source, commit, current, checked):
+    unchecked = {}
+    for path, oid in current.items():
+        if oid is not None and oid not in checked:
+            unchecked[oid] = path
+    objects = list(unchecked)
+    for start in range(0, len(objects), 256):
+        batch = objects[start:start + 256]
+        try:
+            validate_blob_batch(source, batch)
+        except PreflightError as error:
+            for oid in batch:
+                if oid in str(error):
+                    raise PreflightError(f"Commit {commit}, path {unchecked[oid]}: {error}") from error
+            raise PreflightError(f"Could not validate blobs for commit {commit}: {error}") from error
+        checked.update(batch)
+
+
+def inspect_source(source, selection):
+    tip = resolve_tip(source, selection)
+    commits = linear_history(source, tip)
+    checked = set()
+    previous = {}
+    previous_paths = {}
+    for commit in commits:
+        current = read_snapshot(source, commit)
+        paths = portable_paths(current, commit)
+        validate_transition(commit, previous, current, previous_paths, paths)
+        read_metadata(source, commit)
+        validate_blobs(source, commit, current, checked)
+        previous, previous_paths = current, paths
+    return tip, commits

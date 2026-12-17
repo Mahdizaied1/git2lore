@@ -1,33 +1,8 @@
-"""Read Lore command events from a separate offline CLI process."""
+"""Expose the shared adapter to the original stand-alone experiment scripts."""
 
-import json
-import subprocess
+import sys
+from pathlib import Path
 
-LORE_BUILD = "0.16.0+3224"
+sys.path.insert(0, str(Path(__file__).resolve().parents[2]))
 
-
-def require_cli_version(cli):
-    observed = subprocess.check_output([str(cli), "--version"], encoding="utf-8", timeout=30).strip()
-    if observed != f"lore {LORE_BUILD}":
-        raise RuntimeError(f"Expected Lore CLI build {LORE_BUILD}, got {observed}")
-
-
-def cli_events(cli, repository, *command):
-    result = subprocess.run(
-        [str(cli), "--repository", str(repository), "--offline", "--json", *command],
-        cwd=repository,
-        capture_output=True,
-        encoding="utf-8",
-        timeout=60,
-    )
-    if result.returncode:
-        raise RuntimeError(f"Lore CLI {command} failed:\n{result.stdout}{result.stderr}")
-    events = [json.loads(line) for line in result.stdout.splitlines()]
-    completion = event_data(events, "complete")
-    if len(completion) != 1 or completion[0]["status"] != 0:
-        raise RuntimeError(f"Lore CLI {command} reported completion {completion}")
-    return events
-
-
-def event_data(events, tag):
-    return [event["data"] for event in events if event["tagName"] == tag]
+from git2lore.lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
