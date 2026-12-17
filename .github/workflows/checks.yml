@@ -1,0 +1,46 @@
+name: Migration checks
+
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  test:
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [windows-2022, ubuntu-24.04, macos-15]
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 20
+    defaults:
+      run:
+        shell: pwsh
+    steps:
+      - uses: actions/checkout@v6
+        with:
+          persist-credentials: false
+      - uses: actions/setup-python@v6
+        with:
+          python-version: '3.12'
+      - name: Install the package and SDK
+        run: python -m pip install '.[lore]' cffi==2.1.1 pycparser==3.12 build twine
+      - name: Download the pinned CLI
+        run: |
+          $name = if ($IsWindows) { 'lore.exe' } else { 'lore' }
+          $cli = Join-Path $env:RUNNER_TEMP $name
+          python -B scripts/fetch_lore.py --output $cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          "GIT2LORE_LORE_CLI=$cli" >> $env:GITHUB_ENV
+      - name: Test migrations and interrupted recovery
+        run: python -B -m unittest discover -s tests -v
+      - name: Test the Phase 0 experiment
+        run: python -B experiments/phase0/test_phase0.py --lore $env:GIT2LORE_LORE_CLI
+      - name: Build and check distributions locally
+        run: |
+          python -m build
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          python -m twine check --strict (Get-ChildItem dist -File).FullName

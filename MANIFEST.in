@@ -1,0 +1,4 @@
+include AGENTS.md DECISIONS.md HISTORY.md LEARNING.md PROJECT.md RELEASING.md START-HERE.md STATE.md TASKS.md
+recursive-include experiments *.md *.py
+recursive-include scripts *.py
+recursive-include tests *.py

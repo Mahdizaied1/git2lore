@@ -221,6 +221,33 @@ migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] =
         self.assertIn("colliding paths", result.stderr)
         self.assertFalse(self.output.exists())
 
+    def test_streams_large_git_and_lfs_payloads_with_many_paths(self):
+        stress = os.environ.get("GIT2LORE_STRESS") == "1"
+        git_mib, lfs_mib, small_files = (64, 48, 1024) if stress else (12, 9, 132)
+        payload = bytes(range(256)) * (git_mib * 1024 * 1024 // 256)
+        (self.source / "large.bin").write_bytes(payload)
+        lfs_payload = bytes(reversed(range(256))) * (lfs_mib * 1024 * 1024 // 256)
+        digest = hashlib.sha256(lfs_payload).hexdigest()
+        pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {len(lfs_payload)}\n"
+        (self.source / "large-lfs.bin").write_text(pointer, encoding="ascii", newline="\n")
+        cache = self.source / ".git" / "lfs" / "objects" / digest[:2] / digest[2:4] / digest
+        cache.parent.mkdir(parents=True)
+        cache.write_bytes(lfs_payload)
+        for index in range(small_files):
+            name = f"long-descriptive-name-for-small-binary-asset-number-{index:04}.bin"
+            (self.source / "assets" / name).write_bytes(index.to_bytes(2, "big"))
+        self.commit("Add an ordinary binary, an LFS object and many small files")
+        before = directory_fingerprint(self.source)
+
+        migration = self.command("migrate")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        result = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual(report["revisions"][-1]["files_checked"], small_files + 5)
+        self.assertEqual(report["lfs_objects_checked"], 1)
+        self.assertEqual(directory_fingerprint(self.source), before)
+
     def test_preserves_branches_alias_and_both_merge_parents(self):
         base = commit_ids(self.source)[-1]
         feature_tree = self.tree_with("feature.bin", b"feature\0\xff")
@@ -290,6 +317,20 @@ migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] =
         self.assertEqual(result.returncode, 1)
         self.assertIn("branch names differ", result.stderr)
         self.assertEqual(directory_fingerprint(self.output), before)
+
+    def test_resume_does_not_follow_a_link_into_the_git_source(self):
+        self.output.mkdir()
+        target = self.source / "unwritten-lock"
+        try:
+            (self.output / ".git2lore.lock").symlink_to(target)
+        except OSError as error:
+            self.skipTest(f"Cannot create a symlink in this environment: {error}")
+        before = directory_fingerprint(self.source)
+        result = self.command("migrate", "--resume", "--lore", LORE_CLI)
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("Refusing linked migration state", result.stderr)
+        self.assertFalse(target.exists())
+        self.assertEqual(directory_fingerprint(self.source), before)
 
     def test_refuses_octopus_merge_before_output(self):
         base = commit_ids(self.source)[-1]

@@ -11,14 +11,14 @@ class PreflightError(Exception):
     """The selected Git history could not be inspected or failed a check."""
 
 
-def read_git(source, *args, payload=None, allow_missing=False):
+def read_git(source, *args, payload=None, allow_missing=False, stdout=subprocess.PIPE):
     # Avoid repo overrides from the invoking shell and prohibit fetching missing objects.
     environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
     command = ["git", "--no-replace-objects", "-C", str(source), *args]
     operation = " ".join(args)
     try:
-        result = subprocess.run(command, input=payload, capture_output=True, env=environment, timeout=60)
+        result = subprocess.run(command, input=payload, stdout=stdout, stderr=subprocess.PIPE, env=environment, timeout=60)
     except FileNotFoundError as error:
         raise PreflightError("Git was not found on PATH") from error
     except subprocess.TimeoutExpired as error:
@@ -30,7 +30,7 @@ def read_git(source, *args, payload=None, allow_missing=False):
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise PreflightError(f"Git {operation} failed (exit {result.returncode}): {detail}")
-    return result.stdout
+    return result.stdout or b""
 
 
 def linear_history(source, tip):

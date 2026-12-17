@@ -2,7 +2,7 @@
 
 from contextlib import contextmanager
 from importlib.metadata import version
-from pathlib import PurePosixPath
+from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 from lore import Lore, native
@@ -29,6 +29,8 @@ from lore.types.args import (
     LoreStorageFlushArgs,
     LoreStorageOpenArgs,
     LoreStoragePutArgs,
+    LoreStoragePutFileArgs,
+    LoreStoragePutFileItem,
     LoreStoragePutItem,
 )
 from lore.types.enums import LoreEventTag, LoreNodeType
@@ -86,19 +88,23 @@ def resolve_node(settings, tree, path):
 
 
 def store_blob(settings, store, repository_id, payload):
-    if not payload:
+    if isinstance(payload, Path):
+        size = payload.stat().st_size
+        operation = Lore.storage_put_file(settings, LoreStoragePutFileArgs(
+            handle=store, items=[LoreStoragePutFileItem(partition=repository_id, path=str(payload))],
+        ))
+    elif payload:
+        size = len(payload)
+        operation = Lore.storage_put(settings, LoreStoragePutArgs(
+            handle=store, items=[LoreStoragePutItem(partition=repository_id, data=payload)],
+        ))
+    else:
         # Lore represents empty files with the zero hash and no stored fragment.
-        return LoreAddress()
-    stored = one_event(
-        Lore.storage_put(
-            settings,
-            LoreStoragePutArgs(handle=store, items=[LoreStoragePutItem(partition=repository_id, data=payload)]),
-        ),
-        LoreEventTag.STORAGE_PUT_ITEM_COMPLETE,
-    )
+        return 0, LoreAddress()
+    stored = one_event(operation, LoreEventTag.STORAGE_PUT_ITEM_COMPLETE)
     if not stored.stored_local:
         raise RuntimeError(f"Lore did not persist a blob locally: {stored.error.message}")
-    return stored.address
+    return size, stored.address
 
 
 def update_tree(settings, tree, store, repository_id, previous, current, read_payload):
@@ -119,10 +125,10 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
             parent_node_id=resolve_node(settings, tree, parent), name=path.name, kind=LoreNodeType.DIRECTORY,
         )
         if payload is not None:
-            data = read_payload(payload)
+            size, address = store_blob(settings, store, repository_id, read_payload(payload))
             node = LoreRevisionTreeAddEntry(
                 parent_node_id=node.parent_node_id, name=path.name, kind=LoreNodeType.FILE,
-                mode=0o644, size=len(data), address=store_blob(settings, store, repository_id, data),
+                mode=0o644, size=size, address=address,
             )
         Lore.revision_tree_add(settings, LoreRevisionTreeAddArgs(handle=tree, entries=[node])).wait()
 
@@ -133,10 +139,9 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
             continue
         if previous[path] is None or payload is None:
             raise RuntimeError(f"Fixture path changed node type: {path}")
-        data = read_payload(payload)
+        size, address = store_blob(settings, store, repository_id, read_payload(payload))
         edits.append(LoreRevisionTreeModifyEntry(
-            node_id=resolve_node(settings, tree, path.as_posix()), mode=0o644, size=len(data),
-            address=store_blob(settings, store, repository_id, data),
+            node_id=resolve_node(settings, tree, path.as_posix()), mode=0o644, size=size, address=address,
         ))
     if edits:
         Lore.revision_tree_modify(settings, LoreRevisionTreeModifyArgs(handle=tree, entries=edits)).wait()
@@ -219,6 +224,7 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
             source_ids = {revision: commit for commit, revision in hashes.items()}
             branch_ids = {name: bytes.fromhex(branch["id"]) for name, branch in progress.branches.items()}
             branch_tips = {name: source_ids.get(branch["latest"]) for name, branch in progress.branches.items()}
+        last_commit, last_snapshot = None, {}
         with open_store(settings, created) as store:
             for commit, parents in plan.parents.items():
                 if commit in hashes:
@@ -232,11 +238,16 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                     branch_tips[name] = parent
                 if branch_tips[name] != parent:
                     raise RuntimeError(f"Lore branch {name!r} does not continue at Git parent {parent}")
-                previous = snapshot(parent) if parent else {}
+                if parent == last_commit:
+                    previous = last_snapshot
+                else:
+                    previous = snapshot(parent) if parent else {}
+                current = snapshot(commit)
                 with load_tree(settings, store, created, first) as tree:
-                    update_tree(settings, tree, store, created.id, previous, snapshot(commit), read_payload)
+                    update_tree(settings, tree, store, created.id, previous, current, read_payload)
                     hashes[commit] = commit_tree(settings, tree, metadata(commit), branch_ids[name], second)
                 branch_tips[name] = commit
+                last_commit, last_snapshot = commit, current
                 flush_store(settings, store)
             for name, tip in plan.branches.items():
                 if name not in branch_ids:

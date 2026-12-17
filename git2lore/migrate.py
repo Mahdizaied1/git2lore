@@ -3,16 +3,19 @@
 import json
 import os
 from pathlib import Path
+from tempfile import TemporaryDirectory
 
 from .git_source import inspect_commits, inspect_source, read_metadata, read_snapshot
 from .graph import branch_plan, graph_mapping, linear_plan
-from .lfs import lfs_objects, provenance, read_local_object
+from .lfs import lfs_objects, provenance, read_local_object, stage_local_object
 from .preflight import PreflightError, read_git
 from .recovery import output_lock, recover, saved_plan, write_json
 
+BUFFER_LIMIT = 8 * 1024 * 1024
+
 
 def new_destination(source, destination, resume=False):
-    if destination.is_symlink() or (destination.exists() and not resume):
+    if destination.is_symlink() or destination.is_junction() or (destination.exists() and not resume):
         raise PreflightError(f"Output already exists: {destination}")
     if resume and not destination.is_dir():
         raise PreflightError(f"Resume requires an existing migration directory: {destination}")
@@ -55,6 +58,11 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     destination = new_destination(source, destination, resume)
     if resume and cli is None:
         raise PreflightError("Resume requires --lore with the pinned standalone Lore CLI")
+    if resume:
+        for name in ("plan.json", "mapping.json", ".git2lore.lock", "lore", "lore/.lore"):
+            path = destination / name
+            if path.is_symlink() or path.is_junction():
+                raise PreflightError(f"Refusing linked migration state: {path}")
     if resume and not (destination / "plan.json").is_file():
         raise PreflightError("Resume requires the original plan.json produced by migrate")
     lfs_storage = lfs_objects(source)
@@ -62,16 +70,12 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
         raise PreflightError("Output must be outside the source Git LFS cache")
     if all_branches:
         plan = branch_plan(source, selection)
-        pointers = inspect_commits(source, plan.parents, lfs_storage)
+        checked = inspect_commits(source, plan.parents, lfs_storage)
     else:
-        tip, commits, pointers = inspect_source(source, selection, lfs_storage)
+        tip, commits, checked = inspect_source(source, selection, lfs_storage)
         plan = linear_plan(tip, commits)
     require_sdk_version()
-
-    def read_payload(oid):
-        if oid in pointers:
-            return read_local_object(lfs_storage, pointers[oid])
-        return read_git(source, "cat-file", "blob", oid)
+    pointers = checked.pointers
 
     if not resume:
         destination.mkdir()
@@ -96,8 +100,14 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
         else:
             write_json(checkpoint, record)
         try:
-            hashes = write_graph(destination / "lore", plan, lambda commit: read_snapshot(source, commit),
-                                 lambda commit: read_metadata(source, commit), read_payload, progress)
+            with TemporaryDirectory(prefix="git2lore-payload-") as scratch:
+                staging = Path(scratch) / "payload"
+
+                def read_payload(oid):
+                    return payload_for(source, oid, checked, lfs_storage, staging)
+
+                hashes = write_graph(destination / "lore", plan, lambda commit: read_snapshot(source, commit),
+                                     lambda commit: read_metadata(source, commit), read_payload, progress)
             if len(set(hashes.values())) != len(plan.parents):
                 raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
             mapping = migration_mapping(plan, hashes, all_branches, pointers)
@@ -105,3 +115,18 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
         except (LoreError, RuntimeError, OSError, PreflightError) as error:
             raise PreflightError(f"Migration failed. Incomplete output remains at {destination}\n{error}") from error
     return mapping
+
+
+def payload_for(source, oid, checked, lfs_storage, staging):
+    pointer = checked.pointers.get(oid)
+    size = pointer.size if pointer else checked.sizes[oid]
+    if size <= BUFFER_LIMIT:
+        return read_local_object(lfs_storage, pointer) if pointer else read_git(source, "cat-file", "blob", oid)
+    if pointer:
+        stage_local_object(lfs_storage, pointer, staging)
+    else:
+        with staging.open("wb") as destination:
+            read_git(source, "cat-file", "blob", oid, stdout=destination)
+        if staging.stat().st_size != size:
+            raise PreflightError(f"Git blob {oid} changed size after validation")
+    return staging

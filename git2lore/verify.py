@@ -5,10 +5,10 @@ import json
 import os
 import shutil
 from pathlib import Path, PurePosixPath
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, TemporaryFile
 
 from .graph import branch_plan, graph_mapping
-from .lfs import parse_pointer, provenance
+from .lfs import POINTER_LIMIT, parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
 from .preflight import linear_history, read_git, resolve_tip, tree_entries
 
@@ -37,10 +37,17 @@ def materialized_paths(repository):
     for item in repository.iterdir():
         if item.name == ".lore":
             continue
-        for path in (item, *item.rglob("*")):
-            kind = "link" if path.is_symlink() else "tree" if path.is_dir() else "file"
-            paths[path.relative_to(repository).as_posix()] = kind
+        descendants = item.rglob("*") if item.is_dir() and not item.is_symlink() else ()
+        paths[item.name] = path_kind(item)
+        for path in descendants:
+            paths[path.relative_to(repository).as_posix()] = path_kind(path)
     return paths
+
+
+def path_kind(path):
+    if path.is_symlink():
+        return "link"
+    return "tree" if path.is_dir() else "file"
 
 
 def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, info=None):
@@ -83,6 +90,20 @@ def lore_file_info(cli, repository, revision, paths):
     return result
 
 
+def source_digest(source, oid, pointers):
+    # cat-file writes directly to a temporary file so large payloads stay out of Python memory.
+    with TemporaryFile() as blob:
+        read_git(source, "cat-file", "blob", oid, stdout=blob)
+        size = blob.seek(0, os.SEEK_END)
+        blob.seek(0)
+        pointer = parse_pointer(blob.read(POINTER_LIMIT)) if size < POINTER_LIMIT else None
+        if pointer is not None:
+            pointers[oid] = pointer
+            return bytes.fromhex(pointer.sha256), pointer.size
+        blob.seek(0)
+        return hashlib.file_digest(blob, "sha256").digest(), size
+
+
 def compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number):
     sync = cli_events(cli, repository, "revision", "sync", revision)
     targets = event_data(sync, "revisionSyncTarget")
@@ -108,13 +129,7 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
             mismatched.append(path)
             continue
         if oid not in git_digests:
-            data = read_git(source, "cat-file", "blob", oid)
-            pointer = parse_pointer(data)
-            if pointer is None:
-                git_digests[oid] = hashlib.sha256(data).digest(), len(data)
-            else:
-                git_digests[oid] = bytes.fromhex(pointer.sha256), pointer.size
-                pointers[oid] = pointer
+            git_digests[oid] = source_digest(source, oid, pointers)
         digest, size = git_digests[oid]
         with (repository / PurePosixPath(path)).open("rb") as actual:
             if os.fstat(actual.fileno()).st_size != size or hashlib.file_digest(actual, "sha256").digest() != digest:

@@ -51,7 +51,8 @@ def branch_plan(source, selection):
         raise PreflightError("With --all-branches, the selected tip must be a local Git branch tip")
     parents = {}
     roots = []
-    history = read_git(source, "rev-list", "--parents", "--topo-order", "--reverse", *sorted(set(branches.values())))
+    selections = ("\n".join(sorted(set(branches.values()))) + "\n").encode("ascii")
+    history = read_git(source, "rev-list", "--parents", "--topo-order", "--reverse", "--stdin", payload=selections)
     for record in history.decode("ascii").splitlines():
         commit, *ancestor_ids = record.split()
         if len(ancestor_ids) > 2:

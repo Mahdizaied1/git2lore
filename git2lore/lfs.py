@@ -65,5 +65,20 @@ def read_local_object(objects, pointer):
     return data
 
 
+def stage_local_object(objects, pointer, destination):
+    path = object_path(objects, pointer)
+    fingerprint = hashlib.sha256()
+    size = 0
+    with path.open("rb") as source, destination.open("wb") as target:
+        while data := source.read(1024 * 1024):
+            size += len(data)
+            if size > pointer.size:
+                raise PreflightError(f"Local Git LFS object {pointer.sha256} changed during migration")
+            fingerprint.update(data)
+            target.write(data)
+    if size != pointer.size or fingerprint.hexdigest() != pointer.sha256:
+        raise PreflightError(f"Local Git LFS object {pointer.sha256} changed during migration")
+
+
 def provenance(pointers):
     return {oid: asdict(pointer) for oid, pointer in sorted(pointers.items())}

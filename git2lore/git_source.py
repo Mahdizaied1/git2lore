@@ -3,9 +3,10 @@
 import io
 import re
 import unicodedata
+from dataclasses import dataclass
 from pathlib import PurePosixPath
 
-from .lfs import POINTER_LIMIT, parse_pointer, verify_local_object
+from .lfs import LfsPointer, POINTER_LIMIT, parse_pointer, verify_local_object
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
 
 MAX_GIT_METADATA_BYTES = 512 * 1024
@@ -14,6 +15,12 @@ RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "123456789¹²³"
 }
 IDENTITY = re.compile(r"(.+ <[^<>]*>) (\d+) ([+-][0-9]{4})", re.ASCII)
+
+
+@dataclass(frozen=True)
+class CheckedBlobs:
+    sizes: dict[str, int]
+    pointers: dict[str, LfsPointer]
 
 
 def read_snapshot(source, commit):
@@ -62,7 +69,7 @@ def portable_paths(snapshot, commit):
     for path in snapshot:
         name = path.name
         key = unicodedata.normalize("NFC", path.as_posix()).casefold()
-        if (name.endswith((".", " ")) or name.casefold() in {".git", ".lore"}
+        if (len(name.encode("utf-8")) > 255 or name.endswith((".", " ")) or name.casefold() in {".git", ".lore"}
                 or name.split(".", 1)[0].rstrip().upper() in RESERVED_NAMES
                 or any(char in INVALID_PATH_CHARS or ord(char) < 32 for char in name)):
             raise PreflightError(f"Commit {commit} contains an unsupported path {path.as_posix()!r}")
@@ -92,9 +99,10 @@ def object_sizes(source, objects):
 
 
 def validate_blob_batch(source, objects, lfs_storage):
-    small = [(oid, size) for oid, size in object_sizes(source, objects) if size < POINTER_LIMIT]
+    sizes = dict(object_sizes(source, objects))
+    small = [(oid, size) for oid, size in sizes.items() if size < POINTER_LIMIT]
     if not small:
-        return {}
+        return CheckedBlobs(sizes, {})
     request = ("\n".join(oid for oid, _ in small) + "\n").encode("ascii")
     response = io.BytesIO(read_git(source, "cat-file", "--batch", payload=request))
     pointers = {}
@@ -112,32 +120,30 @@ def validate_blob_batch(source, objects, lfs_storage):
                 pointers[oid] = pointer
         except PreflightError as error:
             raise PreflightError(f"Git blob {oid}: {error}") from error
-    return pointers
+    return CheckedBlobs(sizes, pointers)
 
 
 def validate_blobs(source, commit, current, checked, lfs_storage):
     unchecked = {}
     for path, oid in current.items():
-        if oid is not None and oid not in checked:
+        if oid is not None and oid not in checked.sizes:
             unchecked[oid] = path
     objects = list(unchecked)
-    pointers = {}
     for start in range(0, len(objects), 256):
         batch = objects[start:start + 256]
         try:
-            pointers.update(validate_blob_batch(source, batch, lfs_storage))
+            validated = validate_blob_batch(source, batch, lfs_storage)
         except PreflightError as error:
             for oid in batch:
                 if oid in str(error):
                     raise PreflightError(f"Commit {commit}, path {unchecked[oid]}: {error}") from error
             raise PreflightError(f"Could not validate blobs for commit {commit}: {error}") from error
-        checked.update(batch)
-    return pointers
+        checked.sizes.update(validated.sizes)
+        checked.pointers.update(validated.pointers)
 
 
 def inspect_commits(source, commits, lfs_storage):
-    checked = set()
-    pointers = {}
+    checked = CheckedBlobs({}, {})
     previous = {}
     previous_paths = {}
     previous_commit = None
@@ -150,10 +156,10 @@ def inspect_commits(source, commits, lfs_storage):
         paths = portable_paths(current, commit)
         validate_transition(commit, previous, current, previous_paths, paths)
         read_metadata(source, commit)
-        pointers.update(validate_blobs(source, commit, current, checked, lfs_storage))
+        validate_blobs(source, commit, current, checked, lfs_storage)
         previous, previous_paths = current, paths
         previous_commit = commit
-    return pointers
+    return checked
 
 
 def inspect_source(source, selection, lfs_storage):
