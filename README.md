@@ -14,7 +14,9 @@ Use Python 3.12 or newer, Git, and `lore-vcs==0.16.0`. Verification requires the
 
 `$source` is the Git repository root and `$run` is a new path outside the source's worktrees and Git directories. Inspect the JSON from `preflight` before migration. Use the resolved commit ID in later runs to pin the same input. `migrate` creates `lore/` and writes `mapping.json` when it has completed. A failed write can leave an incomplete destination. The verifier uses a temporary copy of the Lore store and reports mismatches in JSON with exit status 1.
 
-This slice supports complete linear histories, portable UTF-8 paths, ordinary `100644` files, binary contents and empty files. It stores Git authors, committers, messages, dates and original commit IDs. The Lore timestamp is the committer instant in milliseconds. Custom metadata retains both identities, original timestamps and UTC offsets. Unsupported modes, Git LFS pointers, merges and extra commit headers are rejected by migration.
+The default mode supports complete linear histories, portable UTF-8 paths, ordinary `100644` files, binary contents and empty files. It stores Git authors, committers, messages, dates and original commit IDs. The Lore timestamp is the committer instant in milliseconds. Custom metadata retains both identities, original timestamps and UTC offsets.
+
+Pass `--all-branches` to both `migrate` and `verify` to include all local Git branch tips and their ancestors. In this mode `--tip` must identify a local branch tip. Two-parent merges retain the order of the original parents. The mapping records the original named branch tips. Lore creates internal branches for merged lines whose Git refs were deleted. Histories with multiple roots, octopus merges, unsupported file modes, extra commit headers or Git LFS pointers are refused.
 
 ## Tests
 

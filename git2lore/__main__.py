@@ -23,13 +23,16 @@ def main():
     writer.add_argument("--output", type=Path, required=True, help="New migration output directory")
     reader.add_argument("--output", type=Path, required=True, help="Directory produced by migrate")
     reader.add_argument("--lore", type=Path, required=True, help="Path to the pinned standalone Lore CLI")
+    for tool in (writer, reader):
+        tool.add_argument("--all-branches", action="store_true", help="Include all local Git branch tips and their ancestors")
     args = parser.parse_args()
 
     try:
         if args.command == "migrate":
-            plan = migrate(args.source, args.tip, args.output)
+            plan = migrate(args.source, args.tip, args.output, all_branches=args.all_branches)
         elif args.command == "verify":
-            plan = verify(args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve())
+            plan = verify(args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
+                          all_branches=args.all_branches)
         else:
             plan = preflight(args.source, args.tip)
     except (PreflightError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

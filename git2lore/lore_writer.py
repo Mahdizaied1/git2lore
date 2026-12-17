@@ -5,15 +5,17 @@ from importlib.metadata import version
 from pathlib import PurePosixPath
 
 from lore import Lore, native
-from lore.types import LoreAddress, LoreMetadata, LoreRevisionTree
+from lore.types import LoreAddress, LoreMetadata, LoreRevisionIdentifier, LoreRevisionTree
 from lore.types.args import (
     LoreBranchInfoArgs,
     LoreGlobalArgs,
     LoreRepositoryCreateArgs,
+    LoreRevisionGraphBranchCreateArgs,
     LoreRevisionTreeAddArgs,
     LoreRevisionTreeAddEntry,
     LoreRevisionTreeCloseArgs,
     LoreRevisionTreeCommitArgs,
+    LoreRevisionTreeCommitOptions,
     LoreRevisionTreeDeleteArgs,
     LoreRevisionTreeDeleteEntry,
     LoreRevisionTreeLoadArgs,
@@ -48,23 +50,30 @@ def one_event(operation, tag):
 
 
 @contextmanager
-def open_tree(settings, repository):
+def open_store(settings, repository):
     store = one_event(
         Lore.storage_open(settings, LoreStorageOpenArgs(repository_path=str(repository.path))),
         LoreEventTag.STORAGE_OPENED,
     ).handle_id
     try:
-        loaded = one_event(
-            Lore.revision_tree_load(settings, LoreRevisionTreeLoadArgs(store=store, repository=repository.id)),
-            LoreEventTag.REVISION_TREE_LOADED,
-        )
-        tree = LoreRevisionTree(loaded.handle_id)
-        try:
-            yield store, tree
-        finally:
-            Lore.revision_tree_close(settings, LoreRevisionTreeCloseArgs(handle=tree)).wait()
+        yield store
     finally:
         Lore.storage_close(settings, LoreStorageCloseArgs(handle=store)).wait()
+
+
+@contextmanager
+def load_tree(settings, store, repository, parent=b""):
+    loaded = one_event(
+        Lore.revision_tree_load(
+            settings, LoreRevisionTreeLoadArgs(store=store, repository=repository.id, revision_hash=parent)
+        ),
+        LoreEventTag.REVISION_TREE_LOADED,
+    )
+    tree = LoreRevisionTree(loaded.handle_id)
+    try:
+        yield tree
+    finally:
+        Lore.revision_tree_close(settings, LoreRevisionTreeCloseArgs(handle=tree)).wait()
 
 
 def resolve_node(settings, tree, path):
@@ -131,7 +140,7 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
         Lore.revision_tree_modify(settings, LoreRevisionTreeModifyArgs(handle=tree, entries=edits)).wait()
 
 
-def commit_tree(settings, tree, metadata, branch_id):
+def commit_tree(settings, tree, metadata, branch_id, second_parent=b""):
     entries = []
     if branch_id is not None:
         entries.append(LoreRevisionTreeMetadataSetEntry(key="branch", value=LoreMetadata.from_context(branch_id)))
@@ -142,7 +151,9 @@ def commit_tree(settings, tree, metadata, branch_id):
         settings, LoreRevisionTreeMetadataSetArgs(handle=tree, entries=entries)
     ).wait()
     committed = one_event(
-        Lore.revision_tree_commit(settings, LoreRevisionTreeCommitArgs(handle=tree)),
+        Lore.revision_tree_commit(settings, LoreRevisionTreeCommitArgs(
+            handle=tree, options=LoreRevisionTreeCommitOptions(parent_other=second_parent),
+        )),
         LoreEventTag.REVISION_TREE_COMMIT_COMPLETE,
     )
     if not any(committed.revision_hash):
@@ -156,20 +167,68 @@ def write_revisions(repository, revisions, read_payload=bytes):
     repository.mkdir()
     settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True)
     try:
-        created = one_event(
-            Lore.repository_create(settings, LoreRepositoryCreateArgs(repository_url="git2lore-fixture")),
-            LoreEventTag.REPOSITORY_CREATE,
-        )
-        branch = one_event(
-            Lore.branch_info(settings, LoreBranchInfoArgs(branch="main")), LoreEventTag.BRANCH_INFO
-        )
+        created, branch = create_repository(settings)
         hashes = []
         previous = {}
-        with open_tree(settings, created) as (store, tree):
+        with open_store(settings, created) as store, load_tree(settings, store, created) as tree:
             for snapshot, metadata in revisions:
                 update_tree(settings, tree, store, created.id, previous, snapshot, read_payload)
                 hashes.append(commit_tree(settings, tree, metadata, branch.id if not hashes else None))
                 previous = snapshot
+        return hashes
+    finally:
+        Lore.shutdown()
+
+
+def create_repository(settings):
+    repository = one_event(
+        Lore.repository_create(settings, LoreRepositoryCreateArgs(repository_url="git2lore-fixture")),
+        LoreEventTag.REPOSITORY_CREATE,
+    )
+    branch = one_event(Lore.branch_info(settings, LoreBranchInfoArgs(branch="main")), LoreEventTag.BRANCH_INFO)
+    return repository, branch
+
+
+def create_branch(settings, store, repository, name, parent):
+    return one_event(
+        Lore.revision_graph_branch_create(settings, LoreRevisionGraphBranchCreateArgs(
+            store=store, repository=repository.id, name=name, from_=LoreRevisionIdentifier(hash=parent),
+        )), LoreEventTag.REVISION_GRAPH_BRANCH,
+    )
+
+
+def write_graph(repository, plan, snapshot, metadata, read_payload):
+    """Commit each Git snapshot against its exact first and optional second parent."""
+    repository.mkdir()
+    settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True)
+    hashes = {}
+    try:
+        created, main = create_repository(settings)
+        branch_ids = {"main": main.id}
+        branch_tips = {"main": None}
+        with open_store(settings, created) as store:
+            for commit, parents in plan.parents.items():
+                name = plan.owners[commit]
+                parent = parents[0] if parents else None
+                first = bytes.fromhex(hashes[parent]) if parent else b""
+                second = bytes.fromhex(hashes[parents[1]]) if len(parents) == 2 else b""
+                if name not in branch_ids:
+                    branch_ids[name] = create_branch(settings, store, created, name, first).branch
+                    branch_tips[name] = parent
+                if branch_tips[name] != parent:
+                    raise RuntimeError(f"Lore branch {name!r} does not continue at Git parent {parent}")
+                previous = snapshot(parent) if parent else {}
+                with load_tree(settings, store, created, first) as tree:
+                    update_tree(settings, tree, store, created.id, previous, snapshot(commit), read_payload)
+                    hashes[commit] = commit_tree(settings, tree, metadata(commit), branch_ids[name], second)
+                branch_tips[name] = commit
+            for name, tip in plan.branches.items():
+                if name not in branch_ids:
+                    alias = create_branch(settings, store, created, name, bytes.fromhex(hashes[tip]))
+                    if alias.latest.hex() != hashes[tip]:
+                        raise RuntimeError(f"Lore branch {name!r} did not retain its Git tip {tip}")
+                elif branch_tips[name] != tip:
+                    raise RuntimeError(f"Lore branch {name!r} did not retain its Git tip {tip}")
         return hashes
     finally:
         Lore.shutdown()

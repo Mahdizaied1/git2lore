@@ -127,17 +127,28 @@ def validate_blobs(source, commit, current, checked):
         checked.update(batch)
 
 
-def inspect_source(source, selection):
-    tip = resolve_tip(source, selection)
-    commits = linear_history(source, tip)
+def inspect_commits(source, commits):
     checked = set()
     previous = {}
     previous_paths = {}
-    for commit in commits:
+    previous_commit = None
+    for commit, parents in commits.items():
+        parent = parents[0] if parents else None
+        if parent != previous_commit:
+            previous = read_snapshot(source, parent) if parent else {}
+            previous_paths = portable_paths(previous, parent)
         current = read_snapshot(source, commit)
         paths = portable_paths(current, commit)
         validate_transition(commit, previous, current, previous_paths, paths)
         read_metadata(source, commit)
         validate_blobs(source, commit, current, checked)
         previous, previous_paths = current, paths
+        previous_commit = commit
+
+
+def inspect_source(source, selection):
+    tip = resolve_tip(source, selection)
+    commits = linear_history(source, tip)
+    parents = {commit: commits[max(0, index - 1):index] for index, commit in enumerate(commits)}
+    inspect_commits(source, parents)
     return tip, commits

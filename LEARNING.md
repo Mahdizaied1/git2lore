@@ -93,3 +93,9 @@ $run = Join-Path ([IO.Path]::GetTempPath()) ('git2lore-mvp-' + [guid]::NewGuid()
 ## Suggested starting point
 
 Start with the Git object lab and use the historical-mode test to connect object traversal to production preflight. For current engineering progress, see [STATE.md](STATE.md).
+
+## Branches and merges
+
+The planner assigns each first-parent line to a Lore branch. A Git branch pointing to an already-assigned commit becomes a ref alias at the same Lore revision. Unnamed side lines retained by a merge get deterministic internal names. The SDK loads the first parent's tree and receives the second parent separately, so the writer recreates Git's committed merge result. Verification finds local branch tips through the CLI and walks both parent edges to recover commit identities from stored metadata. [Graph planner](git2lore/graph.py) · [Lore writer](git2lore/lore_writer.py) · [Verifier](git2lore/verify.py)
+
+Run the `test_preserves_branches_alias_and_both_merge_parents` integration test. Trace the four cases in its fixture: a separate main-line commit, a named side line, a second name at the same tip, and a merged line without a surviving Git branch. [Integration test](tests/test_migration.py)

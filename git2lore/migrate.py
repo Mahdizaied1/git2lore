@@ -4,7 +4,8 @@ import json
 import os
 from pathlib import Path
 
-from .git_source import inspect_source, read_metadata, read_snapshot
+from .git_source import inspect_commits, inspect_source, read_metadata, read_snapshot
+from .graph import branch_plan, graph_mapping
 from .preflight import PreflightError, read_git
 
 
@@ -25,31 +26,42 @@ def new_destination(source, destination):
     return destination
 
 
-def migrate(source, selection, destination):
+def migrate(source, selection, destination, all_branches=False):
     try:
         from lore import LoreError
 
-        from .lore_writer import require_sdk_version, write_revisions
+        from .lore_writer import require_sdk_version, write_graph, write_revisions
     except ImportError as error:
         raise PreflightError("Migration requires the lore-vcs 0.16.0 Python SDK") from error
 
     source = source.resolve()
     destination = new_destination(source, destination)
-    tip, commits = inspect_source(source, selection)
+    if all_branches:
+        plan = branch_plan(source, selection)
+        inspect_commits(source, plan.parents)
+    else:
+        tip, commits = inspect_source(source, selection)
     require_sdk_version()
-    revisions = ((read_snapshot(source, commit), read_metadata(source, commit)) for commit in commits)
+
+    def read_payload(oid):
+        return read_git(source, "cat-file", "blob", oid)
+
     destination.mkdir()
     try:
-        hashes = write_revisions(
-            destination / "lore", revisions, read_payload=lambda oid: read_git(source, "cat-file", "blob", oid)
-        )
-        if len(set(hashes)) != len(commits):
-            raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
-        mapping = {
-            "format": 1,
-            "tip": tip,
-            "revisions": [{"git": git, "lore": lore} for git, lore in zip(commits, hashes, strict=True)],
-        }
+        if all_branches:
+            hashes = write_graph(destination / "lore", plan, lambda commit: read_snapshot(source, commit),
+                                 lambda commit: read_metadata(source, commit), read_payload)
+            mapping = graph_mapping(plan, hashes)
+        else:
+            revisions = ((read_snapshot(source, commit), read_metadata(source, commit)) for commit in commits)
+            hashes = write_revisions(destination / "lore", revisions, read_payload=read_payload)
+            if len(set(hashes)) != len(commits):
+                raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
+            mapping = {
+                "format": 1,
+                "tip": tip,
+                "revisions": [{"git": git, "lore": lore} for git, lore in zip(commits, hashes, strict=True)],
+            }
         staging = destination / "mapping.json.tmp"
         staging.write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
         staging.rename(destination / "mapping.json")

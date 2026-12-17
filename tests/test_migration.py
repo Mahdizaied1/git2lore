@@ -38,6 +38,22 @@ class MigrationTest(unittest.TestCase):
         time = "2024-06-01T12:00:00+02:30"
         commit(self.source, identity, identity, time, time, message + "\n")
 
+    def commit_from_tree(self, message, tree, *parents):
+        command = ["commit-tree", tree, "-m", message]
+        for parent in parents:
+            command.extend(("-p", parent))
+        identity = {
+            "GIT_AUTHOR_NAME": "Test Person", "GIT_AUTHOR_EMAIL": "test@example.invalid",
+            "GIT_COMMITTER_NAME": "Test Person", "GIT_COMMITTER_EMAIL": "test@example.invalid",
+            "GIT_AUTHOR_DATE": "2024-06-01T12:00:00Z", "GIT_COMMITTER_DATE": "2024-06-01T12:00:00Z",
+        }
+        return git(self.source, *command, identity=identity).decode("ascii").strip()
+
+    def tree_with(self, name, payload):
+        (self.source / name).write_bytes(payload)
+        git(self.source, "add", "--all")
+        return git(self.source, "write-tree").decode("ascii").strip()
+
     def test_migrates_and_verifies_exact_content_with_deleted_directory_and_empty_file(self):
         (self.source / "transient").mkdir()
         (self.source / "transient" / "remove.txt").write_bytes(b"temporary")
@@ -108,3 +124,45 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("outside the source repository", rejected.stderr)
         self.assertEqual(directory_fingerprint(self.source), source_before)
+
+    def test_preserves_branches_alias_and_both_merge_parents(self):
+        base = commit_ids(self.source)[-1]
+        feature_tree = self.tree_with("feature.bin", b"feature\0\xff")
+        feature = self.commit_from_tree("Feature", feature_tree, base)
+        (self.source / "feature.bin").unlink()
+        main_tree = self.tree_with("main-only.txt", b"main")
+        main = self.commit_from_tree("Main", main_tree, base)
+        merged_tree = self.tree_with("feature.bin", b"feature\0\xff")
+        merged = self.commit_from_tree("Merge feature", merged_tree, main, feature)
+        detached = self.commit_from_tree("Deleted side branch", feature_tree, base)
+        last = self.commit_from_tree("Merge deleted branch", merged_tree, merged, detached)
+        git(self.source, "update-ref", "refs/heads/main", last)
+        git(self.source, "update-ref", "refs/heads/feature/assets", feature)
+        git(self.source, "update-ref", "refs/heads/alias", feature)
+        before = directory_fingerprint(self.source)
+
+        migration = self.command("migrate", "--all-branches")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        mapping = json.loads(migration.stdout)
+        self.assertEqual(mapping["branches"]["main"]["git"], last)
+        self.assertEqual(mapping["branches"]["feature/assets"], mapping["branches"]["alias"])
+        self.assertEqual(mapping["branches"]["alias"]["git"], feature)
+        self.assertTrue(any(entry["git"] == detached and entry["branch"].startswith("git2lore-")
+                            for entry in mapping["revisions"]))
+        lore_before = directory_fingerprint(self.output)
+        verification = self.command("verify", "--all-branches", "--lore", LORE_CLI)
+        self.assertEqual(verification.returncode, 0, verification.stdout + verification.stderr)
+        self.assertEqual(len(json.loads(verification.stdout)["revisions"]), 8)
+        self.assertEqual(directory_fingerprint(self.source), before)
+        self.assertEqual(directory_fingerprint(self.output), lore_before)
+
+    def test_refuses_octopus_merge_before_output(self):
+        base = commit_ids(self.source)[-1]
+        tree = git(self.source, "rev-parse", "HEAD^{tree}").decode("ascii").strip()
+        branches = [self.commit_from_tree(f"Side {index}", tree, base) for index in range(3)]
+        merge = self.commit_from_tree("Octopus", tree, *branches)
+        git(self.source, "update-ref", "refs/heads/main", merge)
+        result = self.command("migrate", "--all-branches")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn(f"Octopus merge {merge}", result.stderr)
+        self.assertFalse(self.output.exists())
