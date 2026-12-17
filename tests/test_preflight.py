@@ -1,0 +1,109 @@
+"""Exercise the preflight CLI using disposable Git repositories."""
+
+import json
+import subprocess
+import sys
+import unittest
+from pathlib import Path
+from tempfile import TemporaryDirectory
+
+from experiments.phase0.git_fixture import commit_ids, create_git_fixture, directory_fingerprint, git
+
+REPOSITORY = Path(__file__).resolve().parents[1]
+IDENTITY = {
+    "GIT_AUTHOR_NAME": "Preflight Test", "GIT_AUTHOR_EMAIL": "preflight@example.invalid",
+    "GIT_COMMITTER_NAME": "Preflight Test", "GIT_COMMITTER_EMAIL": "preflight@example.invalid",
+    "GIT_AUTHOR_DATE": "2024-04-01T12:00:00Z", "GIT_COMMITTER_DATE": "2024-04-01T12:00:00Z",
+}
+
+
+class PreflightTest(unittest.TestCase):
+    def setUp(self):
+        directory = TemporaryDirectory(prefix="git2lore-preflight-")
+        self.addCleanup(directory.cleanup)
+        self.workspace = Path(directory.name)
+        self.source = self.workspace / "git"
+        create_git_fixture(self.source)
+        self.commits = commit_ids(self.source)
+        self.tree = git(self.source, "rev-parse", "HEAD^{tree}").decode("ascii").strip()
+
+    def run_preflight(self, tip, source=None):
+        source = self.source if source is None else source
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "git2lore", "preflight", "--source", str(source), "--tip", tip],
+            cwd=REPOSITORY, capture_output=True, text=True, timeout=30,
+        )
+
+    def commit_tree(self, message, tree, *parents):
+        arguments = ["commit-tree", tree, "-m", message]
+        for parent in parents:
+            arguments.extend(["-p", parent])
+        return git(self.source, *arguments, identity=IDENTITY).decode("ascii").strip()
+
+    def assert_rejected(self, result, *messages):
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertEqual(result.stdout, "")
+        for message in messages:
+            self.assertIn(message, result.stderr)
+
+    def test_reports_ordered_commits_without_touching_source(self):
+        # An unstaged edit keeps the preflight independent of the checked-out bytes.
+        (self.source / "stable.txt").write_bytes(b"Different worktree bytes\n")
+        before = directory_fingerprint(self.source)
+        result = self.run_preflight("refs/heads/main")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"tip": self.commits[-1], "commits": self.commits})
+        self.assertEqual(directory_fingerprint(self.source), before)
+        self.assertEqual(list(self.workspace.iterdir()), [self.source])
+
+    def test_limits_history_to_selected_tip(self):
+        result = self.run_preflight(self.commits[1])
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {"tip": self.commits[1], "commits": self.commits[:2]})
+
+    def test_rejects_merge_commit(self):
+        side = self.commit_tree("Side branch", self.tree, self.commits[0])
+        merge = self.commit_tree("Merge side branch", self.tree, self.commits[-1], side)
+        result = self.run_preflight(merge)
+        self.assert_rejected(result, f"Merge commit {merge}", "2 parents")
+
+    def test_rejects_unsupported_mode_even_when_restored_at_tip(self):
+        git(self.source, "update-index", "--chmod=+x", "stable.txt")
+        executable_tree = git(self.source, "write-tree").decode("ascii").strip()
+        executable = self.commit_tree("Make stable executable", executable_tree, self.commits[-1])
+        restored = self.commit_tree("Restore stable mode", self.tree, executable)
+        before = directory_fingerprint(self.source)
+        result = self.run_preflight(restored)
+        self.assert_rejected(result, executable, "100755 blob", "stable.txt")
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+    def test_rejects_shallow_clone(self):
+        shallow = self.workspace / "shallow"
+        git(self.workspace, "clone", "--quiet", "--depth=1", self.source.as_uri(), str(shallow))
+        self.assert_rejected(self.run_preflight("HEAD", shallow), "Shallow Git history")
+
+    def test_rejects_grafts_that_can_hide_parents(self):
+        info = self.source / ".git" / "info"
+        info.mkdir(exist_ok=True)
+        (info / "grafts").write_text(f"{self.commits[-1]}\n", encoding="ascii")
+        self.assert_rejected(self.run_preflight("HEAD"), "grafts can override commit parents")
+
+    def test_rejects_non_utf8_committed_path(self):
+        blob = git(self.source, "rev-parse", "HEAD:stable.txt").strip()
+        entries = b"100644 blob " + blob + b"\tinvalid-\xff.txt\0"
+        tree = git(self.source, "mktree", "-z", payload=entries).decode("ascii").strip()
+        commit = self.commit_tree("Add a non-UTF-8 path", tree, self.commits[-1])
+        self.assert_rejected(self.run_preflight(commit), commit, "path outside UTF-8")
+
+    def test_accepts_bare_repository(self):
+        bare = self.workspace / "bare.git"
+        git(self.workspace, "clone", "--quiet", "--bare", str(self.source), str(bare))
+        result = self.run_preflight("HEAD", bare)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["commits"], self.commits)
+
+    def test_rejects_invalid_tip(self):
+        self.assert_rejected(self.run_preflight("does-not-exist"), "rev-parse", "does-not-exist")
+
+    def test_rejects_subdirectory_as_source(self):
+        self.assert_rejected(self.run_preflight("HEAD", self.source / "assets"), "repository root")

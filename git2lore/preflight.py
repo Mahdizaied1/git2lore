@@ -1,0 +1,87 @@
+"""Check the graph and tree entries of one selected Git history."""
+
+import os
+import subprocess
+from pathlib import Path
+
+SUPPORTED_ENTRIES = {(b"040000", b"tree"), (b"100644", b"blob")}
+
+
+class PreflightError(Exception):
+    """The selected Git history could not be inspected or failed a check."""
+
+
+def read_git(source, *args):
+    # Avoid repo overrides from the invoking shell and prohibit fetching missing objects.
+    environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
+    environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
+    command = ["git", "--no-replace-objects", "-C", str(source), *args]
+    operation = " ".join(args)
+    try:
+        result = subprocess.run(command, capture_output=True, env=environment, timeout=60)
+    except FileNotFoundError as error:
+        raise PreflightError("Git was not found on PATH") from error
+    except subprocess.TimeoutExpired as error:
+        raise PreflightError(f"Git {operation} timed out") from error
+    except OSError as error:
+        raise PreflightError(f"Could not run Git {operation}: {error}") from error
+    if result.returncode:
+        detail = result.stderr.decode("utf-8", errors="replace").strip()
+        raise PreflightError(f"Git {operation} failed (exit {result.returncode}): {detail}")
+    return result.stdout
+
+
+def linear_history(source, tip):
+    listed = read_git(source, "rev-list", "--parents", "--topo-order", tip)
+    history = []
+    expected = tip
+    for row in listed.decode("ascii").splitlines():
+        commit, *parents = row.split()
+        if len(parents) > 1:
+            raise PreflightError(f"Merge commit {commit} has {len(parents)} parents. Select a linear Git history")
+        if commit != expected:
+            raise PreflightError(f"Commit {commit} does not continue the selected linear history")
+        history.append(commit)
+        expected = parents[0] if parents else None
+    if expected is not None:
+        raise PreflightError(f"Selected Git history is incomplete. Expected commit {expected}")
+    return list(reversed(history))
+
+
+def check_tree(source, commit):
+    entries = read_git(source, "ls-tree", "-r", "-t", "-z", commit)
+    for entry in entries.split(b"\0")[:-1]:
+        attributes, path = entry.split(b"\t", 1)
+        mode, kind, _object_id = attributes.split()
+        try:
+            name = path.decode("utf-8")
+        except UnicodeDecodeError as error:
+            raise PreflightError(f"Commit {commit} contains a path outside UTF-8: {path!r}") from error
+        if (mode, kind) not in SUPPORTED_ENTRIES:
+            description = attributes.decode("ascii").rsplit(" ", 1)[0]
+            raise PreflightError(f"Commit {commit} contains unsupported Git mode/type {description} at {name!r}")
+
+
+def preflight(source: Path, selection: str):
+    """Return the resolved tip and the commit IDs in oldest-to-newest order."""
+    source = source.resolve()
+    is_bare, is_shallow = read_git(
+        source, "rev-parse", "--is-bare-repository", "--is-shallow-repository"
+    ).splitlines()
+    root_option = "--absolute-git-dir" if is_bare == b"true" else "--show-toplevel"
+    root = Path(os.fsdecode(read_git(source, "rev-parse", root_option).rstrip(b"\r\n")))
+    if root.resolve() != source:
+        raise PreflightError(f"Specify the repository root as --source: {root}")
+    if is_shallow == b"true":
+        raise PreflightError("Shallow Git history is incomplete. Use a repository with full history")
+
+    grafts = read_git(source, "rev-parse", "--path-format=absolute", "--git-path", "info/grafts")
+    if Path(os.fsdecode(grafts.rstrip(b"\r\n"))).is_file():
+        raise PreflightError("Git grafts can override commit parents. Use a repository without info/grafts")
+
+    resolved = read_git(source, "rev-parse", "--verify", "--end-of-options", f"{selection}^{{commit}}")
+    tip = resolved.decode("ascii").strip()
+    commits = linear_history(source, tip)
+    for commit in commits:
+        check_tree(source, commit)
+    return {"tip": tip, "commits": commits}

@@ -1,6 +1,6 @@
 # Learn by building
 
-The goal is to be able to explain, debug and maintain git2lore while delivering a small, independently verified MVP. The owner accepted Phase 0 as a feasibility experiment. Concepts are taught alongside the task that uses them. Explicit owner authorization is required before Phase 1 implementation begins.
+The goal is to be able to explain, debug and maintain git2lore while delivering a small, independently verified MVP. The owner accepted Phase 0 as a feasibility experiment and authorized Phase 1 to begin with read-only Git preflight. Concepts are taught alongside the task that uses them.
 
 For each task, explain the relevant concepts and decisions, show a practical repository example, and discuss the proposed implementation. Build the agreed component in small increments. Walk through the important code, tests and debugging steps. Check understanding and address gaps before moving to the next major component. Use disposable fixtures for exercises and checkpoint both progress and open learning questions. [Phase 0 setup and commands](experiments/phase0/README.md)
 
@@ -54,22 +54,32 @@ foreach ($commit in $commits) {
 2. Which blob IDs changed? What does that tell you about the file bytes and how Git stores snapshots?
 3. `remove.txt` is absent from the current checkout. How could `read_snapshot` still read its bytes from the first commit? Which kind of object stores the filename?
 
-## First building task for discussion
+## P1-01 preflight walkthrough
 
-The first proposed increment of P1-01 is a read-only preflight for one explicitly selected Git tip. Resolve the selection once to a commit ID. Walk its parent chain and inspect committed trees to determine whether the input fits the supported subset. A merge or unsupported file mode should identify the offending commit and, when relevant, path. This first increment would produce a plan or a diagnostic. The Lore writer comes after the supported-input checks are agreed and tested. [Existing fixture reader](experiments/phase0/git_fixture.py)
+The first increment of P1-01 checks the graph and tree entries for one explicitly selected Git tip. The CLI resolves the ref once and passes the pinned commit ID to the graph reader. A root has no parent, a linear commit has one, and a merge has multiple parents. The graph reader walks newest first so it can report the merge before encountering its divergent ancestors. The successful plan lists commits oldest first for a future writer. [CLI entry point](git2lore/__main__.py) · [Preflight implementation](git2lore/preflight.py)
 
-After creating `$lessonRepo` in the lab, compare the root and later lines in `rev-list`. A row contains the commit ID followed by its parent IDs. Examine the tree modes, too. Preflight must inspect the selected history because an unsupported entry could exist in an older snapshot and be absent at the tip.
+Run these commands from the project checkout after creating `$lessonRepo` in the lab.
 
 ```powershell
-$tip = git -C $lessonRepo rev-parse --verify 'HEAD^{commit}'
-git -C $lessonRepo rev-list --parents --topo-order --reverse $tip
-git -C $lessonRepo ls-tree -r -t $tip
+py -3.12 -B -m git2lore preflight --source $lessonRepo --tip refs/heads/main
+py -3.12 -B -m git2lore preflight --source $lessonRepo --tip 'HEAD~1'
 ```
 
-For discussion, should the plan report an unsupported entry that appears only in an older commit? Use the fixture's `remove.txt` to explain why tip-only validation can miss earlier paths.
+The first command prints a JSON plan with three commit IDs and the second prints two. `check_tree()` reads each commit's NUL-delimited tree listing from `git ls-tree -r -t -z`. It accepts `040000` trees and `100644` regular-file blobs with UTF-8 paths. A rejection exits with status 1 and a diagnostic on stderr. The snapshot and metadata reader, blob and LFS checks, and Lore writing and verification are separate work for later increments. [Tree checks](git2lore/preflight.py) · [Phase 0 fixture reader](experiments/phase0/git_fixture.py)
+
+The historical executable-mode test gives you a focused debugging example.
+
+```powershell
+py -3.12 -B -m unittest discover -s tests -v -k test_rejects_unsupported_mode_even_when_restored_at_tip
+```
+
+The test creates an executable `stable.txt` in one commit and restores the regular mode in the next. The reported commit and path lead to the failing tree entry. On a repository with a diagnostic like this, use `git -C $lessonRepo ls-tree -r <commit> -- <path>` with the reported source, commit and path to inspect the mode. [Preflight tests](tests/test_preflight.py)
+
+1. Why can preflight reject a history even when the tip contains only supported file modes?
+2. What does a successful plan establish about the Git history? What would independent verification still need to establish after a migration?
 
 ## Teaching handoff
 
-- **Covered so far** The Git object lesson and fixture lab are available. Owner exercise observations and comprehension answers are pending.
-- **Resume here** Discuss the proposed P1-01 preflight with the owner. Connect the Git object lesson to parent counts and historical tree entries. Resolve scope questions and obtain explicit Phase 1 authorization before implementation.
+- **Covered so far** The Git object lab and read-only preflight are available. The owner has approved and received the first implementation slice. Owner exercise observations and comprehension answers are pending.
+- **Resume here** Review the two preflight walkthrough questions with the owner. Connect their answers to the historical-mode test. Then discuss the next P1-01 component and explain the snapshot, metadata and byte checks it would need before writing to Lore.
 - **Learning progress** Track demonstrated understanding and open questions at each component checkpoint. The long-term goal is for the owner to trace a run and diagnose a verification failure.
