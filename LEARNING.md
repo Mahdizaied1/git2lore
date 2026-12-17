@@ -1,10 +1,12 @@
-# Learning Mode
+# Learn by building
 
-The goal is to be able to explain, debug and maintain git2lore using the Phase 0 code and reproducible experiments. The owner accepted Phase 0 as a technical feasibility experiment. Phase 1 implementation is on hold until the owner understands the Phase 0 implementation and explicitly authorizes development.
+The goal is to be able to explain, debug and maintain git2lore while delivering a small, independently verified MVP. The owner accepted Phase 0 as a feasibility experiment. Concepts are taught alongside the task that uses them. Explicit owner authorization is required before Phase 1 implementation begins.
 
-Work through one module at a time. Start with the problem and terminology, trace the relevant repository code, give a small exercise, and ask the owner to explain what they observed. Review their answers and correct misunderstandings before advancing. Use the disposable fixtures for exercises. Record observed understanding, open questions and the exact next action in the shared checkpoint. [Phase 0 setup and commands](experiments/phase0/README.md)
+For each task, explain the relevant concepts and decisions, show a practical repository example, and discuss the proposed implementation. Build the agreed component in small increments. Walk through the important code, tests and debugging steps. Check understanding and address gaps before moving to the next major component. Use disposable fixtures for exercises and checkpoint both progress and open learning questions. [Phase 0 setup and commands](experiments/phase0/README.md)
 
-## Roadmap
+## Reference roadmap
+
+Use Git internals and the Phase 0 limits during preflight. Bring in the Lore model, SDK, migration and metadata when connecting preflight to the writer. Cover standalone verification and negative tests alongside the readback component. The roadmap can also be followed in order for a deeper review.
 
 | Module | What to learn | Source and practical work |
 | --- | --- | --- |
@@ -15,7 +17,7 @@ Work through one module at a time. Start with the problem and terminology, trace
 | **5. Metadata preservation** | Git authors versus committers, raw identity headers, epoch seconds versus milliseconds, UTC offsets, complete messages and the original Git object ID. Explain the native timestamp and the custom metadata fields. | Compare one raw Git commit with Lore `revision info`. Account for both dates and offsets. [Git metadata parser](experiments/phase0/git_fixture.py) · [Decision log](DECISIONS.md#d-006--git-metadata-mapping-for-the-linear-fixture-accepted) |
 | **6. Independent verification** | Discover history from the standalone Lore CLI, check parents and typed metadata, sync snapshots in a temporary copy, compare paths, raw bytes and regular-file modes, and cross-check the mapping and fingerprints. Identify the shared Git snapshot reader and the separate metadata extraction path. | Run the verifier and trace one result from the JSON report back to the Git and Lore reads. [Verifier](experiments/phase0/verify_fixture.py) · [CLI adapter](experiments/phase0/lore_cli.py) |
 | **7. Positive and negative tests** | What the one-file smoke test proves, which behaviors the full positive test exercises, and how the negative test ensures misleading data fails verification. | Run both integration tests. Trace how the negative case changes persisted bytes and a message and supplies a wrong mapping entry. Diagnose one mismatch using the error text and verifier code. [Smoke test](experiments/phase0/smoke.py) · [Integration tests](experiments/phase0/test_phase0.py) |
-| **8. Architectural limits and Phase 1 concepts** | Distinguish the three-commit Windows x64 fixture from general migration. Study linear-history selection, supported-input checks, unsupported Git modes and features, byte and path safety, isolated output, partial failures, resource limits and diagnostics. | Classify sample inputs as inside the evidence, unsupported by the probe, or still untested. Explain a possible CLI preflight and verification boundary in plain language before any design is proposed for approval. [Project scope](PROJECT.md) · [Fixture limits](experiments/phase0/README.md#independent-verification) |
+| **8. Architectural limits and Phase 1 concepts** | Distinguish the three-commit Windows x64 fixture from general migration. Study linear-history selection, supported-input checks, unsupported Git modes and features, byte and path safety, isolated output, partial failures, resource limits and diagnostics. | Classify sample inputs as inside the evidence, unsupported by the probe, or still untested. Explain the scope and failure behavior of each proposed MVP component. [Project scope](PROJECT.md) · [Fixture limits](experiments/phase0/README.md#independent-verification) |
 
 ## Module 1 lab
 
@@ -52,8 +54,22 @@ foreach ($commit in $commits) {
 2. Which blob IDs changed? What does that tell you about the file bytes and how Git stores snapshots?
 3. `remove.txt` is absent from the current checkout. How could `read_snapshot` still read its bytes from the first commit? Which kind of object stores the filename?
 
+## First building task for discussion
+
+The first proposed increment of P1-01 is a read-only preflight for one explicitly selected Git tip. Resolve the selection once to a commit ID. Walk its parent chain and inspect committed trees to determine whether the input fits the supported subset. A merge or unsupported file mode should identify the offending commit and, when relevant, path. This first increment would produce a plan or a diagnostic. The Lore writer comes after the supported-input checks are agreed and tested. [Existing fixture reader](experiments/phase0/git_fixture.py)
+
+After creating `$lessonRepo` in the lab, compare the root and later lines in `rev-list`. A row contains the commit ID followed by its parent IDs. Examine the tree modes, too. Preflight must inspect the selected history because an unsupported entry could exist in an older snapshot and be absent at the tip.
+
+```powershell
+$tip = git -C $lessonRepo rev-parse --verify 'HEAD^{commit}'
+git -C $lessonRepo rev-list --parents --topo-order --reverse $tip
+git -C $lessonRepo ls-tree -r -t $tip
+```
+
+For discussion, should the plan report an unsupported entry that appears only in an older commit? Use the fixture's `remove.txt` to explain why tip-only validation can miss earlier paths.
+
 ## Teaching handoff
 
-- **Current module** 1, How Git works internally. The first lesson and lab are ready. The owner's answers and exercise observations are pending.
-- **Resume here** Review the three Module 1 questions with the owner. Look for a clear explanation of the path from `HEAD` through the branch, commit and tree to a blob, and how the same bytes can be referenced by several snapshots. Correct any misunderstandings with a focused example before Module 2.
-- **Completion gate** The owner can trace and explain the complete Phase 0 flow, reproduce a run, and diagnose a basic verification failure. Phase 1 still requires explicit owner authorization.
+- **Covered so far** The Git object lesson and fixture lab are available. Owner exercise observations and comprehension answers are pending.
+- **Resume here** Discuss the proposed P1-01 preflight with the owner. Connect the Git object lesson to parent counts and historical tree entries. Resolve scope questions and obtain explicit Phase 1 authorization before implementation.
+- **Learning progress** Track demonstrated understanding and open questions at each component checkpoint. The long-term goal is for the owner to trace a run and diagnose a verification failure.
