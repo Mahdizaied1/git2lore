@@ -1,5 +1,6 @@
 """Exercise migration and independent verification with the pinned Lore release."""
 
+import hashlib
 import importlib.util
 import json
 import os
@@ -116,7 +117,7 @@ class MigrationTest(unittest.TestCase):
         rejected = self.command("migrate")
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("pointer.dat", rejected.stderr)
-        self.assertIn("Git LFS pointer", rejected.stderr)
+        self.assertIn("Local Git LFS object", rejected.stderr)
         self.assertFalse(self.output.exists())
 
         self.output = self.source / "nested"
@@ -124,6 +125,64 @@ class MigrationTest(unittest.TestCase):
         self.assertEqual(rejected.returncode, 1)
         self.assertIn("outside the source repository", rejected.stderr)
         self.assertEqual(directory_fingerprint(self.source), source_before)
+
+    def test_verifies_resolved_lfs_with_only_source_pointer(self):
+        asset = bytes(range(256)) * 4096
+        sha256 = hashlib.sha256(asset).hexdigest()
+        pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{sha256}\nsize {len(asset)}\n"
+        (self.source / "asset.bin").write_bytes(pointer.encode("ascii"))
+        git(self.source, "config", "lfs.storage", "custom-lfs")
+        self.commit("Add a local LFS asset")
+        path = self.source / ".git" / "custom-lfs" / "objects" / sha256[:2] / sha256[2:4] / sha256
+        path.parent.mkdir(parents=True)
+        path.write_bytes(b"x")
+        rejected = self.command("migrate")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("wrong size", rejected.stderr)
+        self.assertFalse(self.output.exists())
+        path.write_bytes(b"x" * len(asset))
+        rejected = self.command("migrate")
+        self.assertEqual(rejected.returncode, 1)
+        self.assertIn("wrong SHA-256", rejected.stderr)
+        self.assertFalse(self.output.exists())
+
+        path.write_bytes(asset)
+        before = directory_fingerprint(self.source)
+        migration = self.command("migrate")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        mapping = json.loads(migration.stdout)
+        self.assertEqual(list(mapping["lfs"].values()), [{
+            "version": "https://git-lfs.github.com/spec/v1", "sha256": sha256, "size": len(asset),
+        }])
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        path.unlink()
+        report = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(json.loads(report.stdout)["lfs_objects_checked"], 1)
+
+    def test_refuses_lfs_extension_before_output(self):
+        (self.source / "pointer.dat").write_bytes(
+            b"version https://git-lfs.github.com/spec/v1\next-1-example data\noid sha256:" + b"0" * 64 + b"\nsize 1\n"
+        )
+        self.commit("Add an extended pointer")
+        result = self.command("migrate")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("unsupported pointer extensions", result.stderr)
+        self.assertFalse(self.output.exists())
+
+    def test_refuses_case_collisions_before_creating_output(self):
+        base = commit_ids(self.source)[-1]
+        blob = git(self.source, "rev-parse", "HEAD:stable.txt").strip()
+        records = [b"100644 blob " + blob + b"\t" + name for name in (b"File.txt", b"file.txt")]
+        payload = b"\0".join(records) + b"\0"
+        tree = git(self.source, "mktree", "-z", payload=payload).decode("ascii").strip()
+        tip = self.commit_from_tree("Case collision", tree, base)
+        git(self.source, "update-ref", "refs/heads/main", tip)
+        result = self.command("migrate")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("colliding paths", result.stderr)
+        self.assertFalse(self.output.exists())
 
     def test_preserves_branches_alias_and_both_merge_parents(self):
         base = commit_ids(self.source)[-1]

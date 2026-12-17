@@ -2,11 +2,13 @@
 
 import hashlib
 import json
+import os
 import shutil
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory
 
 from .graph import branch_plan, graph_mapping
+from .lfs import parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
 from .preflight import linear_history, read_git, resolve_tip, tree_entries
 
@@ -81,7 +83,7 @@ def lore_file_info(cli, repository, revision, paths):
     return result
 
 
-def compare_files(report, cli, repository, source, commit, revision, git_digests, number):
+def compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number):
     sync = cli_events(cli, repository, "revision", "sync", revision)
     targets = event_data(sync, "revisionSyncTarget")
     if len(targets) != 1 or targets[0].get("targetRevision") != revision:
@@ -106,13 +108,28 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
             mismatched.append(path)
             continue
         if oid not in git_digests:
-            git_digests[oid] = hashlib.sha256(read_git(source, "cat-file", "blob", oid)).digest()
+            data = read_git(source, "cat-file", "blob", oid)
+            pointer = parse_pointer(data)
+            if pointer is None:
+                git_digests[oid] = hashlib.sha256(data).digest(), len(data)
+            else:
+                git_digests[oid] = bytes.fromhex(pointer.sha256), pointer.size
+                pointers[oid] = pointer
+        digest, size = git_digests[oid]
         with (repository / PurePosixPath(path)).open("rb") as actual:
-            if hashlib.file_digest(actual, "sha256").digest() != git_digests[oid]:
+            if os.fstat(actual.fileno()).st_size != size or hashlib.file_digest(actual, "sha256").digest() != digest:
                 mismatched.append(path)
     if mismatched:
         report["errors"].append(f"Revision {number}: file bytes, kind or mode differ")
     return {"files_checked": len(paths), "missing_paths": missing, "extra_paths": extra, "mismatched_paths": sorted(mismatched)}
+
+
+def compare_mapping(report, actual, expected, pointers):
+    if pointers:
+        expected["lfs"] = provenance(pointers)
+        report["lfs_objects_checked"] = len(pointers)
+    if actual != expected:
+        report["errors"].append("Mapping differs from independently discovered history")
 
 
 def verify_graph(source, selection, output, cli):
@@ -149,10 +166,8 @@ def verify_graph(source, selection, output, cli):
             return report
         if any(branch_info[name]["latest"] != hashes[tip] for name, tip in plan.branches.items()):
             report["errors"].append("A Lore branch tip differs from its Git branch tip")
-        if manifest != graph_mapping(plan, hashes):
-            report["errors"].append("Mapping differs from independently discovered history")
-
         git_digests = {}
+        pointers = {}
         numbers = {}
         for commit, parents in plan.parents.items():
             revision = hashes[commit]
@@ -162,8 +177,9 @@ def verify_graph(source, selection, output, cli):
             lore_parents = [hashes[parent] for parent in parents] + [ZERO_HASH] * (2 - len(parents))
             metadata = compare_metadata(report, cli, repository, source, commit, entry,
                                         branch_info[plan.owners[commit]]["id"], (list(parents), lore_parents), number, info)
-            files = compare_files(report, cli, repository, source, commit, revision, git_digests, number)
+            files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
             report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
+        compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers)
     if not report["errors"]:
         report["status"] = "pass"
     return report
@@ -193,17 +209,16 @@ def verify(source, selection, output, cli, all_branches=False):
             "format": 1, "tip": tip,
             "revisions": [{"git": git, "lore": lore} for git, lore in zip(commits, hashes, strict=True)],
         }
-        if manifest != expected:
-            report["errors"].append("Mapping differs from independently discovered history")
-
         git_digests = {}
+        pointers = {}
         for index, (commit, entry) in enumerate(zip(commits, entries, strict=True)):
             number = index + 1
             revision = entry["revision"]
             parents = (commits[max(0, index - 1):index], [hashes[index - 1] if index else ZERO_HASH, ZERO_HASH])
             metadata = compare_metadata(report, cli, repository, source, commit, entry, branch["id"], parents, number)
-            files = compare_files(report, cli, repository, source, commit, revision, git_digests, number)
+            files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
             report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
+        compare_mapping(report, manifest, expected, pointers)
 
     if not report["errors"]:
         report["status"] = "pass"

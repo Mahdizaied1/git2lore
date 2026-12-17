@@ -5,10 +5,9 @@ import re
 import unicodedata
 from pathlib import PurePosixPath
 
+from .lfs import POINTER_LIMIT, parse_pointer, verify_local_object
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
 
-LFS_PREFIXES = (b"version https://git-lfs.github.com/spec/v1", b"version https://hawser.github.com/spec/v1")
-MAX_LFS_POINTER_BYTES = 1024
 MAX_GIT_METADATA_BYTES = 512 * 1024
 INVALID_PATH_CHARS = frozenset('<>:"\\|?*')
 RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
@@ -92,12 +91,13 @@ def object_sizes(source, objects):
         yield oid, int(parts[2])
 
 
-def validate_blob_batch(source, objects):
-    small = [(oid, size) for oid, size in object_sizes(source, objects) if size <= MAX_LFS_POINTER_BYTES]
+def validate_blob_batch(source, objects, lfs_storage):
+    small = [(oid, size) for oid, size in object_sizes(source, objects) if size < POINTER_LIMIT]
     if not small:
-        return
+        return {}
     request = ("\n".join(oid for oid, _ in small) + "\n").encode("ascii")
     response = io.BytesIO(read_git(source, "cat-file", "--batch", payload=request))
+    pointers = {}
     for oid, size in small:
         header = f"{oid} blob {size}\n".encode("ascii")
         if response.readline() != header:
@@ -105,30 +105,39 @@ def validate_blob_batch(source, objects):
         data = response.read(size)
         if len(data) != size or response.read(1) != b"\n":
             raise PreflightError(f"Git returned an incomplete blob {oid}")
-        if data.startswith(LFS_PREFIXES):
-            raise PreflightError(f"Git blob {oid} contains a Git LFS pointer. LFS import is not yet supported")
+        try:
+            pointer = parse_pointer(data)
+            if pointer is not None:
+                verify_local_object(lfs_storage, pointer)
+                pointers[oid] = pointer
+        except PreflightError as error:
+            raise PreflightError(f"Git blob {oid}: {error}") from error
+    return pointers
 
 
-def validate_blobs(source, commit, current, checked):
+def validate_blobs(source, commit, current, checked, lfs_storage):
     unchecked = {}
     for path, oid in current.items():
         if oid is not None and oid not in checked:
             unchecked[oid] = path
     objects = list(unchecked)
+    pointers = {}
     for start in range(0, len(objects), 256):
         batch = objects[start:start + 256]
         try:
-            validate_blob_batch(source, batch)
+            pointers.update(validate_blob_batch(source, batch, lfs_storage))
         except PreflightError as error:
             for oid in batch:
                 if oid in str(error):
                     raise PreflightError(f"Commit {commit}, path {unchecked[oid]}: {error}") from error
             raise PreflightError(f"Could not validate blobs for commit {commit}: {error}") from error
         checked.update(batch)
+    return pointers
 
 
-def inspect_commits(source, commits):
+def inspect_commits(source, commits, lfs_storage):
     checked = set()
+    pointers = {}
     previous = {}
     previous_paths = {}
     previous_commit = None
@@ -141,14 +150,14 @@ def inspect_commits(source, commits):
         paths = portable_paths(current, commit)
         validate_transition(commit, previous, current, previous_paths, paths)
         read_metadata(source, commit)
-        validate_blobs(source, commit, current, checked)
+        pointers.update(validate_blobs(source, commit, current, checked, lfs_storage))
         previous, previous_paths = current, paths
         previous_commit = commit
+    return pointers
 
 
-def inspect_source(source, selection):
+def inspect_source(source, selection, lfs_storage):
     tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
     parents = {commit: commits[max(0, index - 1):index] for index, commit in enumerate(commits)}
-    inspect_commits(source, parents)
-    return tip, commits
+    return tip, commits, inspect_commits(source, parents, lfs_storage)

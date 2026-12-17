@@ -99,3 +99,7 @@ Start with the Git object lab and use the historical-mode test to connect object
 The planner assigns each first-parent line to a Lore branch. A Git branch pointing to an already-assigned commit becomes a ref alias at the same Lore revision. Unnamed side lines retained by a merge get deterministic internal names. The SDK loads the first parent's tree and receives the second parent separately, so the writer recreates Git's committed merge result. Verification finds local branch tips through the CLI and walks both parent edges to recover commit identities from stored metadata. [Graph planner](git2lore/graph.py) · [Lore writer](git2lore/lore_writer.py) · [Verifier](git2lore/verify.py)
 
 Run the `test_preserves_branches_alias_and_both_merge_parents` integration test. Trace the four cases in its fixture: a separate main-line commit, a named side line, a second name at the same tip, and a merged line without a surviving Git branch. [Integration test](tests/test_migration.py)
+
+## Git LFS
+
+A Git LFS pointer stores the SHA-256 and size of a payload. `lfs.py` parses canonical pointers, resolves the local content-addressed file and checks the actual bytes. The migration verifies the file again if it reads the payload later. Independent readback compares Lore bytes with the digest and size from the source pointer. Run the LFS integration tests to observe missing, corrupt, extended and valid pointers. [LFS implementation](git2lore/lfs.py) · [Git LFS specification](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)

@@ -6,6 +6,7 @@ from pathlib import Path
 
 from .git_source import inspect_commits, inspect_source, read_metadata, read_snapshot
 from .graph import branch_plan, graph_mapping
+from .lfs import lfs_objects, provenance, read_local_object
 from .preflight import PreflightError, read_git
 
 
@@ -36,14 +37,19 @@ def migrate(source, selection, destination, all_branches=False):
 
     source = source.resolve()
     destination = new_destination(source, destination)
+    lfs_storage = lfs_objects(source)
+    if destination.is_relative_to(lfs_storage):
+        raise PreflightError("Output must be outside the source Git LFS cache")
     if all_branches:
         plan = branch_plan(source, selection)
-        inspect_commits(source, plan.parents)
+        pointers = inspect_commits(source, plan.parents, lfs_storage)
     else:
-        tip, commits = inspect_source(source, selection)
+        tip, commits, pointers = inspect_source(source, selection, lfs_storage)
     require_sdk_version()
 
     def read_payload(oid):
+        if oid in pointers:
+            return read_local_object(lfs_storage, pointers[oid])
         return read_git(source, "cat-file", "blob", oid)
 
     destination.mkdir()
@@ -62,6 +68,8 @@ def migrate(source, selection, destination, all_branches=False):
                 "tip": tip,
                 "revisions": [{"git": git, "lore": lore} for git, lore in zip(commits, hashes, strict=True)],
             }
+        if pointers:
+            mapping["lfs"] = provenance(pointers)
         staging = destination / "mapping.json.tmp"
         staging.write_text(json.dumps(mapping, indent=2) + "\n", encoding="utf-8")
         staging.rename(destination / "mapping.json")
