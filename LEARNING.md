@@ -63,17 +63,17 @@ py -3.12 -B -m git2lore preflight --source $lessonRepo --tip refs/heads/main
 py -3.12 -B -m git2lore preflight --source $lessonRepo --tip 'HEAD~1'
 ```
 
-The first command prints a JSON plan with three commit IDs and the second prints two. `tree_entries()` reads each commit's NUL-delimited tree listing from `git ls-tree -r -t -z`. It accepts `040000` trees and `100644` regular-file blobs with UTF-8 paths. A rejection exits with status 1 and a diagnostic on stderr. [Tree checks](git2lore/preflight.py) · [Phase 0 fixture reader](experiments/phase0/git_fixture.py)
+The first command prints a JSON plan with three commit IDs and the second prints two. `tree_entries()` reads each commit's NUL-delimited tree listing from `git ls-tree -r -t -z`. It accepts `040000` trees and `100644` and `100755` blobs with UTF-8 paths, and yields each file as a `GitBlob(oid, mode)`. A rejection exits with status 1 and a diagnostic on stderr. [Tree checks](git2lore/preflight.py) · [Phase 0 fixture reader](experiments/phase0/git_fixture.py)
 
-The historical executable-mode test gives you a focused debugging example.
+The symlink and submodule test gives you a focused debugging example.
 
 ```powershell
-py -3.12 -B -m unittest discover -s tests -v -k test_rejects_unsupported_mode_even_when_restored_at_tip
+py -3.12 -B -m unittest discover -s tests -v -k test_preflight_rejects_symlink_submodule_and_file_to_dir_transition
 ```
 
-The test creates an executable `stable.txt` in one commit and restores the regular mode in the next. The reported commit and path lead to the failing tree entry. On a repository with a diagnostic like this, use `git -C $lessonRepo ls-tree -r <commit> -- <path>` with the reported source, commit and path to inspect the mode. [Preflight tests](tests/test_preflight.py)
+Each case commits an unsupported entry on top of the fixture. The reported commit and path lead to the failing tree entry. On a repository with a diagnostic like this, use `git -C $lessonRepo ls-tree -r <commit> -- <path>` with the reported source, commit and path to inspect the mode. [Adversarial tests](tests/test_audit_adversarial.py)
 
-1. Why can preflight reject a history even when the tip contains only supported file modes?
+1. Why can preflight reject a history even when the tip contains only supported entries?
 2. What does a successful plan establish about the Git history? What would independent verification still need to establish after a migration?
 
 ## Linear migration and independent readback
@@ -99,6 +99,14 @@ Start with the Git object lab and use the historical-mode test to connect object
 The planner assigns each first-parent line to a Lore branch. A Git branch pointing to an already-assigned commit becomes a ref alias at the same Lore revision. Unnamed side lines retained by a merge get deterministic internal names. The SDK loads the first parent's tree and receives the second parent separately, so the writer recreates Git's committed merge result. Verification finds local branch tips through the CLI and walks both parent edges to recover commit identities from stored metadata. [Graph planner](git2lore/graph.py) · [Lore writer](git2lore/lore_writer.py) · [Verifier](git2lore/verify.py)
 
 Run the `test_preserves_branches_alias_and_both_merge_parents` integration test. Trace the four cases in its fixture: a separate main-line commit, a named side line, a second name at the same tip, and a merged line without a surviving Git branch. [Integration test](tests/test_migration.py)
+
+## File modes
+
+Lore stores a caller-defined 13-bit mode per file node and reads bit 0 as the executable bit. git2lore maps Git `100644` to `0o644` and `100755` to `0o755`. Because the snapshot value carries the mode, a commit that only flips the executable bit still modifies the node. The verifier compares the mode in `lore file info` with Git's. On POSIX it also checks the executable bit of the materialized file, which Windows cannot represent. Run `test_preserves_executable_modes_and_mode_only_changes` and `test_verifier_detects_a_lost_executable_bit`. [Lore v0.16.0 header](https://github.com/EpicGames/lore/blob/v0.16.0/lore-capi/lore.h) · [Writer](git2lore/lore_writer.py) · [Verifier](git2lore/verify.py)
+
+## Tags and notes
+
+Lore `0.16.0` has no tags or notes. `refs.py` lists `refs/tags/` and `refs/notes/` before any output exists and refuses them unless the caller passes `--exclude-tags` or `--exclude-notes`. Excluded refs and their targets go into `plan.json` and `mapping.json`, so resume refuses a changed set and verify detects one. Lightweight tags point at commits, annotated tags at tag objects, and notes refs at notes commits. The record keeps the ref's direct target in each case. [Ref policy](git2lore/refs.py) · [Tests](tests/test_migration.py)
 
 ## Git LFS
 

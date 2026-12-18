@@ -10,6 +10,7 @@ from .graph import branch_plan, graph_mapping, linear_plan
 from .lfs import lfs_storage_root, provenance, read_local_object, stage_local_object
 from .preflight import PreflightError, read_git
 from .recovery import output_lock, recover, saved_plan, write_json
+from .refs import excluded_refs
 
 BUFFER_LIMIT = 8 * 1024 * 1024
 
@@ -33,7 +34,7 @@ def new_destination(source, destination, resume=False):
     return destination
 
 
-def migration_mapping(plan, hashes, all_branches, pointers):
+def migration_mapping(plan, hashes, all_branches, pointers, excluded):
     if all_branches:
         mapping = graph_mapping(plan, hashes)
     else:
@@ -43,10 +44,12 @@ def migration_mapping(plan, hashes, all_branches, pointers):
         }
     if pointers:
         mapping["lfs"] = provenance(pointers)
+    if excluded:
+        mapping["excluded_refs"] = excluded
     return mapping
 
 
-def migrate(source, selection, destination, all_branches=False, resume=False, cli=None):
+def migrate(source, selection, destination, all_branches=False, resume=False, cli=None, exclude=frozenset()):
     try:
         from lore import LoreError
 
@@ -69,6 +72,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     lfs_storage = (lfs_root / "objects").resolve()
     if destination.is_relative_to(lfs_root) or lfs_root.is_relative_to(destination):
         raise PreflightError("Output must be outside the source Git LFS cache")
+    excluded = excluded_refs(source, exclude)
     if all_branches:
         plan = branch_plan(source, selection)
         checked = inspect_commits(source, plan.parents, lfs_storage)
@@ -83,7 +87,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     checkpoint = destination / "plan.json"
     manifest = destination / "mapping.json"
     with output_lock(destination):
-        record = saved_plan(plan, all_branches, pointers)
+        record = saved_plan(plan, all_branches, pointers, excluded)
         progress = None
         if resume:
             if json.loads(checkpoint.read_text(encoding="utf-8")) != record:
@@ -92,7 +96,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
             if manifest.exists():
                 if progress is None or progress.hashes.keys() != plan.parents.keys():
                     raise PreflightError("A completed mapping exists but the Lore store is incomplete")
-                mapping = migration_mapping(plan, progress.hashes, all_branches, pointers)
+                mapping = migration_mapping(plan, progress.hashes, all_branches, pointers, excluded)
                 if json.loads(manifest.read_text(encoding="utf-8")) != mapping:
                     raise PreflightError("Completed mapping.json differs from verified Lore history")
                 if progress.branches.keys() != plan.branches.keys() | set(plan.owners.values()):
@@ -104,14 +108,14 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
             with TemporaryDirectory(prefix="git2lore-payload-") as scratch:
                 staging = Path(scratch) / "payload"
 
-                def read_payload(oid):
-                    return payload_for(source, oid, checked, lfs_storage, staging)
+                def read_payload(blob):
+                    return payload_for(source, blob.oid, checked, lfs_storage, staging)
 
                 hashes = write_graph(destination / "lore", plan, lambda commit: read_snapshot(source, commit),
                                      lambda commit: read_metadata(source, commit), read_payload, progress)
             if len(set(hashes.values())) != len(plan.parents):
                 raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
-            mapping = migration_mapping(plan, hashes, all_branches, pointers)
+            mapping = migration_mapping(plan, hashes, all_branches, pointers, excluded)
             write_json(manifest, mapping)
         except (LoreError, RuntimeError, OSError, PreflightError) as error:
             raise PreflightError(f"Migration failed. Incomplete output remains at {destination}\n{error}") from error

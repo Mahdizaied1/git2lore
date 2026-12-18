@@ -27,10 +27,10 @@ class PreflightTest(unittest.TestCase):
         self.commits = commit_ids(self.source)
         self.tree = git(self.source, "rev-parse", "HEAD^{tree}").decode("ascii").strip()
 
-    def run_preflight(self, tip, source=None):
+    def run_preflight(self, tip, source=None, *arguments):
         source = self.source if source is None else source
         return subprocess.run(
-            [sys.executable, "-B", "-m", "git2lore", "preflight", "--source", str(source), "--tip", tip],
+            [sys.executable, "-B", "-m", "git2lore", "preflight", "--source", str(source), "--tip", tip, *arguments],
             cwd=REPOSITORY, capture_output=True, text=True, timeout=30,
         )
 
@@ -67,15 +67,43 @@ class PreflightTest(unittest.TestCase):
         result = self.run_preflight(merge)
         self.assert_rejected(result, f"Merge commit {merge}", "2 parents")
 
-    def test_rejects_unsupported_mode_even_when_restored_at_tip(self):
+    def test_accepts_executable_mode_changes(self):
         git(self.source, "update-index", "--chmod=+x", "stable.txt")
         executable_tree = git(self.source, "write-tree").decode("ascii").strip()
         executable = self.commit_tree("Make stable executable", executable_tree, self.commits[-1])
         restored = self.commit_tree("Restore stable mode", self.tree, executable)
         before = directory_fingerprint(self.source)
         result = self.run_preflight(restored)
-        self.assert_rejected(result, executable, "100755 blob", "stable.txt")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["commits"], [*self.commits, executable, restored])
         self.assertEqual(directory_fingerprint(self.source), before)
+
+    def test_refuses_tags_and_notes_unless_explicitly_excluded(self):
+        git(self.source, "tag", "v1.0", self.commits[0])
+        git(self.source, "tag", "--annotate", "--message=Release", "v2.0", identity=IDENTITY)
+        annotated = git(self.source, "rev-parse", "refs/tags/v2.0").decode("ascii").strip()
+        self.assert_rejected(self.run_preflight("HEAD"), "Git tags", "found 2", "refs/tags/v1.0", "--exclude-tags")
+
+        git(self.source, "notes", "add", "--message=Reviewed", self.commits[-1], identity=IDENTITY)
+        notes = git(self.source, "rev-parse", "refs/notes/commits").decode("ascii").strip()
+        self.assert_rejected(self.run_preflight("HEAD", None, "--exclude-tags"), "Git notes", "--exclude-notes")
+
+        before = directory_fingerprint(self.source)
+        result = self.run_preflight("HEAD", None, "--exclude-tags", "--exclude-notes")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "tip": self.commits[-1], "commits": self.commits,
+            "excluded_refs": {"refs/notes/commits": notes, "refs/tags/v1.0": self.commits[0], "refs/tags/v2.0": annotated},
+        })
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+    def test_reports_package_version(self):
+        from git2lore import __version__
+
+        result = subprocess.run([sys.executable, "-B", "-m", "git2lore", "--version"],
+                                cwd=REPOSITORY, capture_output=True, text=True, timeout=30)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(result.stdout.strip(), f"git2lore {__version__}")
 
     def test_rejects_shallow_clone(self):
         shallow = self.workspace / "shallow"

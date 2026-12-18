@@ -1,36 +1,74 @@
 # git2lore
 
-git2lore recreates a selected Git history (linear or multi-branch with two-parent merges and local Git LFS payloads) in a local, offline Lore repository. A separate verifier reads the result through the standalone Lore CLI and compares the revision graph, paths, file bytes, modes and metadata with Git.
+git2lore recreates a selected Git history in a new, local, offline [Lore](https://github.com/EpicGames/lore) repository. It handles linear histories, or all local branches with two-parent merges, plus local Git LFS payloads. A separate verifier reads the result back through the standalone Lore CLI and compares the revision graph, paths, file bytes, file modes and metadata with Git.
 
-## Run from the checkout
+This is an experimental alpha (`0.1.0a1`). It is pinned to Lore `0.16.0` and has been validated on Windows x64 and Linux x64 only. It refuses Git features it cannot reproduce exactly, rather than dropping them. Keep your Git repository: git2lore never modifies it, and nothing here is a substitute for a backup.
 
-Use Python 3.12 or newer and Git. In a virtual environment, install with `python -m pip install '.[lore]'`. The `lore` extra installs `lore-vcs==0.16.0` for migrations. Verification and resume use standalone Lore build `0.16.0+3224`. `python -B scripts/fetch_lore.py --output <new-cli-path>` downloads and checksum-verifies the corresponding CLI. The [Phase 0 Windows setup](experiments/phase0/README.md#windows-x64-setup) defines the PowerShell variables used below. [Official Lore release](https://github.com/EpicGames/lore/releases/tag/v0.16.0)
+## Requirements
 
-```powershell
-& $probePy -B -m git2lore preflight --source $source --tip main
-& $probePy -B -m git2lore migrate --source $source --tip main --output $run
-& $probePy -B -m git2lore verify --source $source --tip main --output $run --lore $probeLore
+- Python 3.12 or newer, and Git on `PATH`.
+- For `migrate`: the Lore Python SDK `lore-vcs==0.16.0`, installed by the `lore` extra. Its Linux wheels need glibc 2.39 or newer.
+- For `verify` and `migrate --resume`: the standalone Lore CLI, build `0.16.0+3224`, from the [Lore v0.16.0 release](https://github.com/EpicGames/lore/releases/tag/v0.16.0). From a source checkout or sdist, `python scripts/fetch_lore.py --output <new-path>` downloads it and checks its pinned SHA-256.
+
+macOS has not been validated.
+
+## Usage
+
+```text
+python -m pip install "git2lore[lore]"        # or a local wheel/sdist path with [lore]
+git2lore --version
+git2lore preflight --source <git-repo> --tip main
+git2lore migrate   --source <git-repo> --tip main --output <new-dir>
+git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lore-cli>
 ```
 
-`$source` is the Git repository root and `$run` is a new path outside the source's worktrees and Git directories. Inspect the JSON from `preflight` before migration. Use the resolved commit ID in later runs to pin the same input. `migrate` records `plan.json`, creates `lore/` and writes `mapping.json` when it has completed. The verifier uses a temporary copy of the Lore store and reports mismatches in JSON with exit status 1.
+`--source` is the repository root (a worktree root or a bare repository). `--output` must be a new path outside the repository, its Git directories, its worktrees and its Git LFS storage. `preflight` performs every source check that `migrate` does and prints the plan as JSON without writing anything. Use the resolved commit ID it reports as `--tip` to pin the same input in later runs.
 
-To continue an interrupted migration, rerun `migrate` with the same inputs, `--resume`, and `--lore $probeLore`. Resume independently verifies the persisted prefix before appending and retains the existing Lore revision IDs. It refuses a changed plan or divergent Lore output. If interruption damaged the store during initialization or a storage write, keep the failed directory for diagnosis and use a fresh destination.
+`migrate` writes `plan.json`, then `lore/` (the Lore repository), and finally `mapping.json`, which maps each Git commit to its Lore revision. `verify` works on a temporary copy of the Lore store and prints a JSON report. It exits with status 1 if any revision, path, byte, mode, metadata entry, branch tip or mapping entry differs. Pass the same selection options (`--tip`, `--all-branches`, `--exclude-tags`, `--exclude-notes`) to all three commands.
 
-Payloads above 8 MiB use temporary files and Lore's file-backed upload. Verification needs temporary disk space for a copy of the Lore store and the largest materialized snapshot. The CLI writes the fresh destination and its own temporary files. Source files, refs, index and LFS cache are read-only inputs.
+To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume independently verifies the revisions already written before appending, and keeps their Lore IDs. It refuses a changed plan or divergent Lore state. If interruption damaged the store while it was being created, keep that directory for diagnosis and start again with a fresh `--output`.
 
-The default mode supports complete linear histories, portable UTF-8 paths, ordinary `100644` files, binary contents and empty files. It stores Git authors, committers, messages, dates and original commit IDs. The Lore timestamp is the committer instant in milliseconds. Custom metadata retains both identities, original timestamps and UTC offsets.
+## What is migrated
 
-Pass `--all-branches` to `preflight`, `migrate`, and `verify` to include all local Git branch tips and their ancestors. In this mode `--tip` must identify a local branch tip. Two-parent merges retain the order of the original parents. The mapping records the original named branch tips. Lore creates internal branches for merged lines whose Git refs were deleted. Histories with multiple roots, octopus merges, unsupported file modes, extra commit headers and path collisions are refused by `preflight` and `migrate`.
+| Git feature | Behavior |
+| --- | --- |
+| Linear history ending at `--tip` | Migrated to Lore branch `main` |
+| `--all-branches`: every local branch tip and its ancestors | Migrated with original branch names, shared-tip aliases and exact two-parent merge order. Merged lines whose branch was deleted get internal `git2lore-<commit>` branches |
+| Regular files (`100644`) and executable files (`100755`) | Migrated with Lore modes `0o644` and `0o755`, including mode-only changes. Windows has no executable bit, so a Windows checkout of the Lore repository does not mark the files executable, but the mode is still stored |
+| Directories, empty files, binary contents | Migrated byte for byte |
+| Commit message, author, committer, both dates and UTC offsets, original commit ID | Lore `message`, `created-by`, `committed-by` and timestamp (committer time in milliseconds), plus `git-commit`, `git-author` and `git-committer` metadata holding the raw headers |
+| Git LFS v1 pointers whose payload is in the local LFS cache (including `lfs.storage`) | The payload is migrated after size and SHA-256 checks. The pointer is recorded in `mapping.json`. git2lore never fetches from the network |
 
-Standard Git LFS pointers resolve to payloads already in the local Git LFS cache, including a configured `lfs.storage` directory. Migration checks each payload's size and SHA-256 before creating output. `mapping.json` records pointer provenance. The verifier checks actual Lore bytes against the source pointer, so it can run after the local payload has been removed. Missing payloads and pointer extensions fail explicitly. The tool works offline. [Git LFS pointer specification](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)
+## What is refused or excluded
 
-## Tests
+git2lore checks the whole selected history before it creates any output, and stops with an explanation when it finds any of the following:
 
-```powershell
-$env:GIT2LORE_LORE_CLI = $probeLore
-& $probePy -B -m unittest discover -s tests -v
+- Symbolic links (`120000`) and submodules (`160000`).
+- Commits with headers other than `tree`, `parent`, `author` and `committer`, including signed commits (`gpgsig`), `encoding` and `mergetag`.
+- Merges in linear mode, octopus merges (three or more parents), and in `--all-branches` mode, more than one root commit.
+- Shallow clones and `info/grafts`.
+- Non-UTF-8 paths or metadata, names that are invalid or reserved on Windows, `.git` or `.lore` path components, case-insensitive path collisions, case-only renames and paths that change between file and directory.
+- Missing or corrupt LFS payloads and LFS pointer extensions.
+- **Git tags (`refs/tags/*`) and Git notes (`refs/notes/*`).** Lore `0.16.0` has no tag or notes concept, so they cannot be migrated. git2lore refuses a repository that has any, unless you pass `--exclude-tags` and/or `--exclude-notes`. With those options, every excluded ref name and the object it pointed to are recorded under `excluded_refs` in the preflight output, `plan.json` and `mapping.json`. `verify` checks that the record still matches the source. Commit messages never include note text.
+
+Not read at all: unselected local branches in linear mode, remote-tracking branches (`refs/remotes/*`), the stash, reflogs, replace refs, hooks, configuration, the index and uncommitted working-tree changes. git2lore reads committed Git objects only.
+
+## Resource use
+
+Payloads larger than 8 MiB are streamed through temporary files and Lore's file-backed upload, so memory use stays roughly flat as file sizes grow. `verify` needs temporary disk space for a copy of the Lore store plus the largest materialized snapshot. Each Git and Lore subprocess call has a fixed 60-second timeout, so a single multi-gigabyte blob or snapshot on slow storage can stop a run. The run then fails without touching the source, and the partial output is kept for diagnosis or `--resume`.
+
+## Development
+
+From a checkout with the `lore` extra installed:
+
+```text
+python scripts/fetch_lore.py --output <new-path>
+GIT2LORE_LORE_CLI=<new-path> python -B -m unittest discover -s tests -v
+python -B experiments/phase0/test_phase0.py --lore <new-path>
 ```
 
-The integration cases require both the pinned SDK and `GIT2LORE_LORE_CLI`. They create disposable repositories and compare fingerprints to detect changes to the original Git and Lore directories. See the [study guide](LEARNING.md) for a small runnable example and the paths through the code.
+Set `GIT2LORE_STRESS=1` to enlarge the large-payload test to a 64 MiB Git blob, a 48 MiB LFS payload and over a thousand paths. The integration tests create disposable repositories and fingerprint them to show that the Git source and finished Lore output are not modified. `RELEASING.md`, `LEARNING.md` and `experiments/phase0/README.md` in the source distribution describe the release checks, the code paths and the original feasibility experiment.
 
-The [release preparation guide](RELEASING.md) records packaging commands, the platform matrix and release gates.
+## License
+
+MIT. Lore and `lore-vcs` are separate projects by Epic Games, distributed under their own licenses. git2lore is not affiliated with or endorsed by Epic Games.

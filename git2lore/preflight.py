@@ -3,12 +3,19 @@
 import os
 import subprocess
 from pathlib import Path
+from typing import NamedTuple
 
-SUPPORTED_ENTRIES = {(b"040000", b"tree"), (b"100644", b"blob")}
+# Lore reads bit 0 of a node's caller-defined mode as the executable bit.
+FILE_MODES = {b"100644": 0o644, b"100755": 0o755}
 
 
 class PreflightError(Exception):
     """The selected Git history could not be inspected or failed a check."""
+
+
+class GitBlob(NamedTuple):
+    oid: str
+    mode: int
 
 
 def read_git(source, *args, payload=None, allow_missing=False, stdout=subprocess.PIPE):
@@ -63,10 +70,13 @@ def tree_entries(source, commit):
         if name in seen or any(part in {"", ".", ".."} for part in name.split("/")):
             raise PreflightError(f"Commit {commit} contains an unsafe or duplicate Git path: {name!r}")
         seen.add(name)
-        if (mode, kind) not in SUPPORTED_ENTRIES:
+        if (mode, kind) == (b"040000", b"tree"):
+            yield name, None
+        elif kind == b"blob" and mode in FILE_MODES:
+            yield name, GitBlob(object_id.decode("ascii"), FILE_MODES[mode])
+        else:
             description = attributes.decode("ascii").rsplit(" ", 1)[0]
             raise PreflightError(f"Commit {commit} contains unsupported Git mode/type {description} at {name!r}")
-        yield name, None if kind == b"tree" else object_id.decode("ascii")
 
 
 def resolve_tip(source: Path, selection: str):
@@ -90,13 +100,15 @@ def resolve_tip(source: Path, selection: str):
     return resolved.decode("ascii").strip()
 
 
-def preflight(source: Path, selection: str, all_branches: bool = False):
+def preflight(source: Path, selection: str, all_branches: bool = False, exclude=frozenset()):
     """Validate a Git selection and return its resolved tip and commit IDs."""
     from .git_source import inspect_commits, inspect_source
     from .graph import branch_plan
     from .lfs import lfs_objects, provenance
+    from .refs import excluded_refs
 
     source = source.resolve()
+    excluded = excluded_refs(source, exclude)
     lfs_storage = lfs_objects(source)
     if all_branches:
         plan = branch_plan(source, selection)
@@ -107,4 +119,6 @@ def preflight(source: Path, selection: str, all_branches: bool = False):
         result = {"tip": tip, "commits": commits}
     if checked.pointers:
         result["lfs"] = provenance(checked.pointers)
+    if excluded:
+        result["excluded_refs"] = excluded
     return result

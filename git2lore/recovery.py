@@ -59,11 +59,14 @@ def write_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def saved_plan(plan, all_branches, pointers):
-    return {
+def saved_plan(plan, all_branches, pointers, excluded):
+    record = {
         "format": 1, "lore_build": LORE_BUILD, "all_branches": all_branches, "tip": plan.tip,
         "branches": plan.branches, "commits": list(plan.parents), "lfs": provenance(pointers),
     }
+    if excluded:
+        record["excluded_refs"] = excluded
+    return record
 
 
 def check_branch_progress(plan, hashes, branches):

@@ -4,24 +4,38 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "git2lore"
-version = "0.1.0a1"
+dynamic = ["version"]
 description = "Offline Git-to-Lore migration with independent verification"
 readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
+authors = [{ name = "git2lore contributors" }]
+keywords = ["git", "lore", "migration", "version-control", "git-lfs"]
 classifiers = [
     "Development Status :: 3 - Alpha",
     "Environment :: Console",
+    "Intended Audience :: Developers",
+    "Operating System :: Microsoft :: Windows",
+    "Operating System :: POSIX :: Linux",
     "Programming Language :: Python :: 3 :: Only",
+    "Programming Language :: Python :: 3.12",
     "Topic :: Software Development :: Version Control",
+    "Topic :: Software Development :: Version Control :: Git",
 ]
 
 [project.optional-dependencies]
 lore = ["lore-vcs==0.16.0"]
 
+[project.urls]
+"Lore v0.16.0" = "https://github.com/EpicGames/lore/releases/tag/v0.16.0"
+"Lore import request" = "https://github.com/EpicGames/lore/issues/23"
+
 [project.scripts]
 git2lore = "git2lore.__main__:main"
+
+[tool.setuptools.dynamic]
+version = { attr = "git2lore.__version__" }
 
 [tool.setuptools.packages.find]
 include = ["git2lore"]

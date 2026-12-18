@@ -125,9 +125,9 @@ def validate_blob_batch(source, objects, lfs_storage):
 
 def validate_blobs(source, commit, current, checked, lfs_storage):
     unchecked = {}
-    for path, oid in current.items():
-        if oid is not None and oid not in checked.sizes:
-            unchecked[oid] = path
+    for path, blob in current.items():
+        if blob is not None and blob.oid not in checked.sizes:
+            unchecked[blob.oid] = path
     objects = list(unchecked)
     for start in range(0, len(objects), 256):
         batch = objects[start:start + 256]

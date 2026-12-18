@@ -331,7 +331,7 @@ source, output = Path(sys.argv[1]), Path(sys.argv[2])
 commits = sys.argv[3:]
 revisions = [(read_snapshot(source, cid), read_metadata(source, cid)) for cid in commits]
 revisions[0][1]["bogus-key"] = "bogus-val"
-hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: git(source, "cat-file", "blob", oid))
+hashes = write_revisions(output / "lore", revisions, read_payload=lambda blob: git(source, "cat-file", "blob", blob.oid))
 (output / "mapping.json").write_text(json.dumps({
     "format": 1, "tip": commits[-1],
     "revisions": [{"git": c, "lore": h} for c, h in zip(commits, hashes, strict=True)],

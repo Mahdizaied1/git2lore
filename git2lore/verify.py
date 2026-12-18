@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 import shutil
+import stat
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 
@@ -11,6 +12,7 @@ from .graph import branch_plan, graph_mapping
 from .lfs import POINTER_LIMIT, parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
+from .refs import excluded_refs
 
 ZERO_HASH = "0" * 64
 
@@ -156,34 +158,41 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
     extra = sorted(seen.keys() - expected.keys())
     if missing or extra:
         report["errors"].append(f"Revision {number}: materialized paths differ")
-    paths = sorted(path for path, oid in expected.items() if oid is not None and seen.get(path) == "file")
+    paths = sorted(path for path, blob in expected.items() if blob is not None and seen.get(path) == "file")
     info = lore_file_info(cli, repository, revision, paths)
     mismatched = []
-    for path, oid in expected.items():
+    for path, blob in expected.items():
         if path not in seen:
             continue
-        if oid is None:
+        if blob is None:
             if seen[path] != "tree":
                 mismatched.append(path)
             continue
-        if seen[path] != "file" or info.get(path, {}).get("mode") != 0o644:
+        if seen[path] != "file" or info.get(path, {}).get("mode") != blob.mode:
             mismatched.append(path)
             continue
-        if oid not in git_digests:
-            git_digests[oid] = source_digest(source, oid, pointers)
-        digest, size = git_digests[oid]
+        if blob.oid not in git_digests:
+            git_digests[blob.oid] = source_digest(source, blob.oid, pointers)
+        digest, size = git_digests[blob.oid]
         with (repository / PurePosixPath(path)).open("rb") as actual:
-            if os.fstat(actual.fileno()).st_size != size or hashlib.file_digest(actual, "sha256").digest() != digest:
+            status = os.fstat(actual.fileno())
+            # Windows has no executable bit to materialize, so only the Lore record is comparable there.
+            if os.name == "posix" and bool(status.st_mode & stat.S_IXUSR) != bool(blob.mode & 0o100):
+                mismatched.append(path)
+            elif status.st_size != size or hashlib.file_digest(actual, "sha256").digest() != digest:
                 mismatched.append(path)
     if mismatched:
         report["errors"].append(f"Revision {number}: file bytes, kind or mode differ")
     return {"files_checked": len(paths), "missing_paths": missing, "extra_paths": extra, "mismatched_paths": sorted(mismatched)}
 
 
-def compare_mapping(report, actual, expected, pointers):
+def compare_mapping(report, actual, expected, pointers, excluded):
     if pointers:
         expected["lfs"] = provenance(pointers)
         report["lfs_objects_checked"] = len(pointers)
+    if excluded:
+        expected["excluded_refs"] = excluded
+        report["excluded_refs"] = len(excluded)
     if actual != expected:
         report["errors"].append("Mapping differs from independently discovered history")
 
@@ -228,7 +237,7 @@ def verify_committed_revisions(report, cli, repository, source, plan, hashes, by
     return pointers
 
 
-def verify_graph(source, selection, output, cli):
+def verify_graph(source, selection, output, cli, excluded):
     plan = branch_plan(source, selection)
     report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
     manifest_path = output / "mapping.json"
@@ -262,16 +271,17 @@ def verify_graph(source, selection, output, cli):
         if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
             report["errors"].append("A Lore branch tip differs from its expected Git commit")
         pointers = verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info)
-        compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers)
+        compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers, excluded)
     if not report["errors"]:
         report["status"] = "pass"
     return report
 
 
-def verify(source, selection, output, cli, all_branches=False):
+def verify(source, selection, output, cli, all_branches=False, exclude=frozenset()):
     require_cli_version(cli)
+    excluded = excluded_refs(source, exclude)
     if all_branches:
-        return verify_graph(source, selection, output, cli)
+        return verify_graph(source, selection, output, cli, excluded)
     tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
     manifest_path = output / "mapping.json"
@@ -312,7 +322,7 @@ def verify(source, selection, output, cli, all_branches=False):
             metadata = compare_metadata(report, cli, repository, source, commit, entry, branch["id"], parents, number)
             files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
             report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
-        compare_mapping(report, manifest, expected, pointers)
+        compare_mapping(report, manifest, expected, pointers, excluded)
 
     if not report["errors"]:
         report["status"] = "pass"

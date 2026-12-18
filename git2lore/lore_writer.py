@@ -107,8 +107,12 @@ def store_blob(settings, store, repository_id, payload):
     return size, stored.address
 
 
+def file_mode(payload):
+    return getattr(payload, "mode", 0o644)
+
+
 def update_tree(settings, tree, store, repository_id, previous, current, read_payload):
-    """Paths map to file payload identifiers and None for directories."""
+    """Paths map to file payload identifiers, optionally carrying a mode, and None for directories."""
     removed = previous.keys() - current.keys()
     deletes = [
         LoreRevisionTreeDeleteEntry(node_id=resolve_node(settings, tree, path.as_posix()))
@@ -128,7 +132,7 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
             size, address = store_blob(settings, store, repository_id, read_payload(payload))
             node = LoreRevisionTreeAddEntry(
                 parent_node_id=node.parent_node_id, name=path.name, kind=LoreNodeType.FILE,
-                mode=0o644, size=size, address=address,
+                mode=file_mode(payload), size=size, address=address,
             )
         Lore.revision_tree_add(settings, LoreRevisionTreeAddArgs(handle=tree, entries=[node])).wait()
 
@@ -141,7 +145,8 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
             raise RuntimeError(f"Fixture path changed node type: {path}")
         size, address = store_blob(settings, store, repository_id, read_payload(payload))
         edits.append(LoreRevisionTreeModifyEntry(
-            node_id=resolve_node(settings, tree, path.as_posix()), mode=0o644, size=size, address=address,
+            node_id=resolve_node(settings, tree, path.as_posix()), mode=file_mode(payload), size=size,
+            address=address,
         ))
     if edits:
         Lore.revision_tree_modify(settings, LoreRevisionTreeModifyArgs(handle=tree, entries=edits)).wait()

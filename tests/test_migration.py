@@ -50,6 +50,12 @@ class MigrationTest(unittest.TestCase):
         }
         return git(self.source, *command, identity=identity).decode("ascii").strip()
 
+    def set_executable(self, name, executable=True):
+        # Set both bits so `git add` agrees with the index whether or not core.filemode is enabled.
+        os.chmod(self.source / name, 0o755 if executable else 0o644)
+        git(self.source, "add", "--", name)
+        git(self.source, "update-index", "--chmod=+x" if executable else "--chmod=-x", "--", name)
+
     def tree_with(self, name, payload):
         (self.source / name).write_bytes(payload)
         git(self.source, "add", "--all")
@@ -87,7 +93,7 @@ migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] =
     def lore(self, *command):
         result = subprocess.run(
             [LORE_CLI, "--offline", "--json", "--repository", str(self.output / "lore"), *command],
-            capture_output=True, encoding="utf-8", timeout=30,
+            cwd=self.output / "lore", capture_output=True, encoding="utf-8", timeout=30,
         )
         self.assertEqual(result.returncode, 0, result.stdout + result.stderr)
         return [json.loads(line) for line in result.stdout.splitlines()]
@@ -123,6 +129,114 @@ migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] =
         self.assertNotEqual(retry.returncode, 0)
         self.assertIn("Output already exists", retry.stderr)
         self.assertEqual(directory_fingerprint(self.output), lore_before)
+
+    def add_executable_history(self):
+        (self.source / "tool.sh").write_bytes(b"#!/bin/sh\necho tool\n")
+        self.set_executable("tool.sh")
+        self.commit("Add an executable script")
+        self.set_executable("stable.txt")
+        self.commit("Make a file executable without changing it")
+        self.set_executable("tool.sh", False)
+        self.commit("Clear the executable bit")
+        modes = [git(self.source, "ls-tree", revision, "tool.sh", "stable.txt").decode("ascii").split()[::4]
+                 for revision in ("HEAD~2", "HEAD~1", "HEAD")]
+        self.assertEqual(modes, [["100644", "100755"], ["100755", "100755"], ["100755", "100644"]])
+
+    def test_preserves_executable_modes_and_mode_only_changes(self):
+        self.add_executable_history()
+        before = directory_fingerprint(self.source)
+        migration = self.command("migrate")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        revisions = [entry["lore"] for entry in json.loads(migration.stdout)["revisions"]]
+        self.assertEqual(len(set(revisions)), 6)
+
+        report = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(json.loads(report.stdout)["status"], "pass")
+        self.assertEqual(directory_fingerprint(self.source), before)
+        modes = []
+        for revision in revisions[3:]:
+            events = self.lore("file", "info", "--revision", revision, "--", "stable.txt", "tool.sh")
+            info = {event["data"]["path"]: event["data"]["mode"] for event in events if event["tagName"] == "fileInfo"}
+            modes.append([info["stable.txt"], info["tool.sh"]])
+        self.assertEqual(modes, [[0o644, 0o755], [0o755, 0o755], [0o755, 0o644]])
+
+    def test_verifier_detects_a_lost_executable_bit(self):
+        self.add_executable_history()
+        commits = commit_ids(self.source)
+        self.output.mkdir()
+        script = """
+import json, sys
+from pathlib import Path
+from experiments.phase0.git_fixture import git
+from git2lore.git_source import read_metadata, read_snapshot
+from git2lore.lore_writer import write_revisions
+
+source, output = Path(sys.argv[1]), Path(sys.argv[2])
+commits = sys.argv[3:]
+# Plain object IDs carry no mode, so every file is written as 0o644.
+revisions = [({path: blob and blob.oid for path, blob in read_snapshot(source, cid).items()}, read_metadata(source, cid))
+             for cid in commits]
+hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: git(source, "cat-file", "blob", oid))
+(output / "mapping.json").write_text(json.dumps({
+    "format": 1, "tip": commits[-1], "revisions": [{"git": c, "lore": h} for c, h in zip(commits, hashes)],
+}), encoding="utf-8")
+"""
+        writer = subprocess.run([sys.executable, "-B", "-c", script, str(self.source), str(self.output), *commits],
+                                cwd=ROOT, capture_output=True, encoding="utf-8", timeout=90)
+        self.assertEqual(writer.returncode, 0, writer.stderr)
+        result = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(result.returncode, 1, result.stdout + result.stderr)
+        report = json.loads(result.stdout)
+        self.assertEqual([entry["mismatched_paths"] for entry in report["revisions"][3:]],
+                         [["tool.sh"], ["stable.txt", "tool.sh"], ["stable.txt"]])
+        self.assertEqual(report["revisions"][2]["mismatched_paths"], [])
+
+    def test_records_explicitly_excluded_tags_and_notes(self):
+        commits = commit_ids(self.source)
+        identity = {f"GIT_{role}_{field}": value for role in ("AUTHOR", "COMMITTER") for field, value in (
+            ("NAME", "Test Person"), ("EMAIL", "test@example.invalid"), ("DATE", "2024-06-01T12:00:00Z"))}
+        git(self.source, "tag", "v1", commits[0])
+        git(self.source, "notes", "add", "--message=Reviewed", commits[-1], identity=identity)
+        notes = git(self.source, "rev-parse", "refs/notes/commits").decode("ascii").strip()
+        before = directory_fingerprint(self.source)
+
+        refused = self.command("migrate")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("--exclude-tags", refused.stderr)
+        refused = self.command("migrate", "--exclude-tags")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("--exclude-notes", refused.stderr)
+        self.assertFalse(self.output.exists())
+
+        migration = self.command("migrate", "--exclude-tags", "--exclude-notes")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        excluded = {"refs/notes/commits": notes, "refs/tags/v1": commits[0]}
+        self.assertEqual(json.loads(migration.stdout)["excluded_refs"], excluded)
+        plan = json.loads((self.output / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["excluded_refs"], excluded)
+
+        unflagged = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(unflagged.returncode, 1)
+        self.assertIn("--exclude-tags", unflagged.stderr)
+        report = self.command("verify", "--lore", LORE_CLI, "--exclude-tags", "--exclude-notes")
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(json.loads(report.stdout)["excluded_refs"], 2)
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        git(self.source, "tag", "v2", commits[1])
+        changed = self.command("verify", "--lore", LORE_CLI, "--exclude-tags", "--exclude-notes")
+        self.assertEqual(changed.returncode, 1, changed.stdout + changed.stderr)
+        self.assertIn("Mapping differs from independently discovered history", json.loads(changed.stdout)["errors"])
+
+    def test_resume_refuses_a_changed_set_of_excluded_tags(self):
+        self.interrupt_after_flush(1)
+        git(self.source, "tag", "late-tag")
+        before = directory_fingerprint(self.output)
+        result = self.command("migrate", "--resume", "--lore", LORE_CLI, "--exclude-tags")
+        self.assertEqual(result.returncode, 1)
+        self.assertIn("differs from plan.json", result.stderr)
+        self.assertEqual(directory_fingerprint(self.output), before)
 
     def test_verifier_detects_wrong_metadata_bytes_and_mapping(self):
         migration = self.command("migrate")
@@ -226,6 +340,7 @@ migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] =
         git_mib, lfs_mib, small_files = (64, 48, 1024) if stress else (12, 9, 132)
         payload = bytes(range(256)) * (git_mib * 1024 * 1024 // 256)
         (self.source / "large.bin").write_bytes(payload)
+        self.set_executable("large.bin")
         lfs_payload = bytes(reversed(range(256))) * (lfs_mib * 1024 * 1024 // 256)
         digest = hashlib.sha256(lfs_payload).hexdigest()
         pointer = f"version https://git-lfs.github.com/spec/v1\noid sha256:{digest}\nsize {len(lfs_payload)}\n"
