@@ -2,16 +2,21 @@
 
 import json
 import os
-import shutil
 from contextlib import contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from .lfs import provenance
-from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
+from .lore_cli import LORE_BUILD, require_cli_version
 from .preflight import PreflightError
-from .verify import ZERO_HASH, discover_revisions, verify_committed_revisions
+from .verify import (
+    ZERO_HASH,
+    copy_lore_store,
+    discover_revisions,
+    inspect_lore_state,
+    verify_committed_revisions,
+)
 
 
 @dataclass(frozen=True)
@@ -94,19 +99,12 @@ def recover(source, destination, cli, plan):
         return None
     with TemporaryDirectory(prefix="git2lore-resume-") as temporary:
         repository = Path(temporary)
-        shutil.copytree(lore / ".lore", repository / ".lore")
-        status = cli_events(cli, repository, "repository", "status")
-        (details,) = event_data(status, "repositoryStatusRevision")
-        if any(details[key] != ZERO_HASH for key in ("revisionStaged", "revisionMerged", "revisionRemote")):
-            raise PreflightError("Resume requires an offline Lore store without staged or merged workspace state")
-        listed = event_data(cli_events(cli, repository, "branch", "list"), "branchListEntry")
-        if any(entry.get("archived") or entry.get("location") != "local" for entry in listed):
-            raise PreflightError("Resume found an archived or remote Lore branch")
-        branches = {entry["name"]: entry for entry in listed}
-        hashes, entries = discover_revisions(cli, repository, plan.parents, (entry["latest"] for entry in listed))
+        copy_lore_store(lore, repository)
+        repo_id, branches = inspect_lore_state(cli, repository)
+        hashes, entries = discover_revisions(cli, repository, plan.parents, (entry["latest"] for entry in branches.values()))
         check_branch_progress(plan, hashes, branches)
         report = {"errors": [], "revisions": []}
         verify_committed_revisions(report, cli, repository, source, plan, hashes, entries, branches)
         if report["errors"]:
             raise PreflightError(f"Persisted Lore revisions failed resume verification: {report['errors']}")
-        return Progress(bytes.fromhex(details["repository"]), hashes, branches)
+        return Progress(repo_id, hashes, branches)

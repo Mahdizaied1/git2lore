@@ -7,7 +7,7 @@ from tempfile import TemporaryDirectory
 
 from .git_source import inspect_commits, inspect_source, read_metadata, read_snapshot
 from .graph import branch_plan, graph_mapping, linear_plan
-from .lfs import lfs_objects, provenance, read_local_object, stage_local_object
+from .lfs import lfs_storage_root, provenance, read_local_object, stage_local_object
 from .preflight import PreflightError, read_git
 from .recovery import output_lock, recover, saved_plan, write_json
 
@@ -26,9 +26,9 @@ def new_destination(source, destination, resume=False):
     private_paths = read_git(source, "rev-parse", "--path-format=absolute", "--git-dir", "--git-common-dir")
     worktrees = read_git(source, "worktree", "list", "--porcelain", "-z")
     roots = [source.resolve()]
-    roots.extend(Path(os.fsdecode(path)).resolve() for path in private_paths.rstrip(b"\r\n").split(b"\n"))
+    roots.extend(Path(os.fsdecode(path)).resolve() for path in private_paths.splitlines() if path)
     roots.extend(Path(os.fsdecode(row[9:])).resolve() for row in worktrees.split(b"\0") if row.startswith(b"worktree "))
-    if any(destination.is_relative_to(root) for root in roots):
+    if any(destination.is_relative_to(root) or root.is_relative_to(destination) for root in roots):
         raise PreflightError("Output must be outside the source repository and its worktrees")
     return destination
 
@@ -65,8 +65,9 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
                 raise PreflightError(f"Refusing linked migration state: {path}")
     if resume and not (destination / "plan.json").is_file():
         raise PreflightError("Resume requires the original plan.json produced by migrate")
-    lfs_storage = lfs_objects(source)
-    if destination.is_relative_to(lfs_storage):
+    lfs_root = lfs_storage_root(source)
+    lfs_storage = (lfs_root / "objects").resolve()
+    if destination.is_relative_to(lfs_root) or lfs_root.is_relative_to(destination):
         raise PreflightError("Output must be outside the source Git LFS cache")
     if all_branches:
         plan = branch_plan(source, selection)

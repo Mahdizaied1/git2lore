@@ -90,11 +90,21 @@ def resolve_tip(source: Path, selection: str):
     return resolved.decode("ascii").strip()
 
 
-def preflight(source: Path, selection: str):
-    """Return the resolved tip and the commit IDs in oldest-to-newest order."""
-    tip = resolve_tip(source, selection)
-    commits = linear_history(source, tip)
-    for commit in commits:
-        for _ in tree_entries(source, commit):
-            pass
-    return {"tip": tip, "commits": commits}
+def preflight(source: Path, selection: str, all_branches: bool = False):
+    """Validate a Git selection and return its resolved tip and commit IDs."""
+    from .git_source import inspect_commits, inspect_source
+    from .graph import branch_plan
+    from .lfs import lfs_objects, provenance
+
+    source = source.resolve()
+    lfs_storage = lfs_objects(source)
+    if all_branches:
+        plan = branch_plan(source, selection)
+        checked = inspect_commits(source, plan.parents, lfs_storage)
+        result = {"tip": plan.tip, "branches": plan.branches, "commits": list(plan.parents)}
+    else:
+        tip, commits, checked = inspect_source(source, selection, lfs_storage)
+        result = {"tip": tip, "commits": commits}
+    if checked.pointers:
+        result["lfs"] = provenance(checked.pointers)
+    return result

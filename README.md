@@ -1,6 +1,6 @@
 # git2lore
 
-git2lore recreates a selected linear Git history in a local, offline Lore repository. A separate verifier reads the result through the standalone Lore CLI and compares the revision graph, paths, file bytes, modes and metadata with Git.
+git2lore recreates a selected Git history (linear or multi-branch with two-parent merges and local Git LFS payloads) in a local, offline Lore repository. A separate verifier reads the result through the standalone Lore CLI and compares the revision graph, paths, file bytes, modes and metadata with Git.
 
 ## Run from the checkout
 
@@ -20,7 +20,7 @@ Payloads above 8 MiB use temporary files and Lore's file-backed upload. Verifica
 
 The default mode supports complete linear histories, portable UTF-8 paths, ordinary `100644` files, binary contents and empty files. It stores Git authors, committers, messages, dates and original commit IDs. The Lore timestamp is the committer instant in milliseconds. Custom metadata retains both identities, original timestamps and UTC offsets.
 
-Pass `--all-branches` to both `migrate` and `verify` to include all local Git branch tips and their ancestors. In this mode `--tip` must identify a local branch tip. Two-parent merges retain the order of the original parents. The mapping records the original named branch tips. Lore creates internal branches for merged lines whose Git refs were deleted. Histories with multiple roots, octopus merges, unsupported file modes, extra commit headers and path collisions are refused.
+Pass `--all-branches` to `preflight`, `migrate`, and `verify` to include all local Git branch tips and their ancestors. In this mode `--tip` must identify a local branch tip. Two-parent merges retain the order of the original parents. The mapping records the original named branch tips. Lore creates internal branches for merged lines whose Git refs were deleted. Histories with multiple roots, octopus merges, unsupported file modes, extra commit headers and path collisions are refused by `preflight` and `migrate`.
 
 Standard Git LFS pointers resolve to payloads already in the local Git LFS cache, including a configured `lfs.storage` directory. Migration checks each payload's size and SHA-256 before creating output. `mapping.json` records pointer provenance. The verifier checks actual Lore bytes against the source pointer, so it can run after the local payload has been removed. Missing payloads and pointer extensions fail explicitly. The tool works offline. [Git LFS pointer specification](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)
 

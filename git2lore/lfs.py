@@ -29,11 +29,15 @@ def parse_pointer(blob):
     return LfsPointer(matched[1].decode("ascii"), matched[2].decode("ascii"), int(matched[3]))
 
 
-def lfs_objects(source):
+def lfs_storage_root(source):
     common = read_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
     storage = read_git(source, "config", "--path", "--get", "lfs.storage", allow_missing=True)
     base = Path(os.fsdecode(common.rstrip(b"\r\n")))
-    return (base / Path(os.fsdecode(storage.rstrip(b"\r\n") or b"lfs")) / "objects").resolve()
+    return (base / Path(os.fsdecode(storage.rstrip(b"\r\n") or b"lfs"))).resolve()
+
+
+def lfs_objects(source):
+    return (lfs_storage_root(source) / "objects").resolve()
 
 
 def object_path(objects, pointer):

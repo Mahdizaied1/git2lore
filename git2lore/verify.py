@@ -10,25 +10,66 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from .graph import branch_plan, graph_mapping
 from .lfs import POINTER_LIMIT, parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
-from .preflight import linear_history, read_git, resolve_tip, tree_entries
+from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
 
 ZERO_HASH = "0" * 64
 
 
+def copy_lore_store(lore_dir, target_dir):
+    if lore_dir.is_symlink() or lore_dir.is_junction():
+        raise PreflightError(f"Refusing linked migration state: {lore_dir}")
+    store = lore_dir / ".lore"
+    if store.is_symlink() or store.is_junction():
+        raise PreflightError(f"Refusing linked migration state: {store}")
+    if not store.is_dir():
+        raise PreflightError(f"Incomplete or damaged Lore store at {lore_dir}; use a fresh destination")
+    for root, dirs, files in os.walk(store, followlinks=False):
+        root_path = Path(root)
+        for name in (*dirs, *files):
+            entry = root_path / name
+            if entry.is_symlink() or entry.is_junction():
+                raise PreflightError(f"Refusing linked Lore store entry: {entry}")
+    shutil.copytree(store, target_dir / ".lore")
+
+
+def inspect_lore_state(cli, repository):
+    status = cli_events(cli, repository, "repository", "status")
+    (details,) = event_data(status, "repositoryStatusRevision")
+    if any(details[key] != ZERO_HASH for key in ("revisionStaged", "revisionMerged", "revisionRemote")):
+        raise PreflightError("Lore store contains staged, merged or remote workspace state")
+    listed = event_data(cli_events(cli, repository, "branch", "list"), "branchListEntry")
+    if any(entry.get("archived") or entry.get("location") != "local" for entry in listed):
+        raise PreflightError("Lore store contains an archived or remote branch")
+    return bytes.fromhex(details["repository"]), {entry["name"]: entry for entry in listed}
+
+
 def git_details(source, commit):
     # Git's pretty printer provides a separate metadata path from the writer's header parser.
-    fields = "%P%x00%an%x00%ae%x00%at%x00%ai%x00%cn%x00%ce%x00%ct%x00%ci%x00%B"
-    raw = read_git(source, "show", "--no-patch", "--no-notes", "--encoding=UTF-8", f"--format=format:{fields}", commit)
-    parents, an, ae, at, ai, cn, ce, ct, ci, message = raw.decode("utf-8").split("\0", 9)
-    author, committer = f"{an} <{ae}>", f"{cn} <{ce}>"
-    return parents.split(), {
+    raw = read_git(source, "show", "--no-patch", "--no-notes", "--encoding=UTF-8", "--format=raw", commit)
+    header_block = raw.decode("utf-8").split("\n\n", 1)[0]
+    parents = []
+    headers = {}
+    for line in header_block.split("\n"):
+        key, _, value = line.partition(" ")
+        if key == "parent":
+            parents.append(value)
+        elif key in {"author", "committer"}:
+            headers[key] = value
+    author_raw = headers["author"]
+    committer_raw = headers["committer"]
+    author, _, _ = author_raw.rsplit(" ", 2)
+    committer, seconds, _ = committer_raw.rsplit(" ", 2)
+    message = read_git(
+        source, "show", "--no-patch", "--no-notes", "--encoding=UTF-8", "--format=format:%B", commit
+    ).decode("utf-8")
+    return parents, {
         "message": message,
-        "timestamp": int(ct) * 1000,
+        "timestamp": int(seconds) * 1000,
         "created-by": author,
         "committed-by": committer,
         "git-commit": commit,
-        "git-author": f"{author} {at} {ai.rsplit(' ', 1)[-1]}",
-        "git-committer": f"{committer} {ct} {ci.rsplit(' ', 1)[-1]}",
+        "git-author": author_raw,
+        "git-committer": committer_raw,
     }
 
 
@@ -67,7 +108,7 @@ def compare_metadata(report, cli, repository, source, commit, entry, branch, par
         for key, value in expected.items()
     }
     expected["branch"] = {"tagName": "context", "data": branch}
-    mismatched = sorted(key for key, value in expected.items() if observed.get(key) != value)
+    mismatched = sorted(key for key in (expected.keys() | observed.keys()) if observed.get(key) != expected.get(key))
     if mismatched or len(observed) != len(records):
         report["errors"].append(f"Revision {number}: metadata mismatch or duplicate keys {mismatched}")
     return mismatched
@@ -190,26 +231,36 @@ def verify_committed_revisions(report, cli, repository, source, plan, hashes, by
 def verify_graph(source, selection, output, cli):
     plan = branch_plan(source, selection)
     report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
-    manifest = json.loads((output / "mapping.json").read_text(encoding="utf-8"))
+    manifest_path = output / "mapping.json"
+    if manifest_path.is_symlink() or manifest_path.is_junction():
+        raise PreflightError(f"Refusing linked migration state: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     with TemporaryDirectory(prefix="git2lore-verify-graph-") as temporary:
         repository = Path(temporary)
-        shutil.copytree(output / "lore" / ".lore", repository / ".lore")
-        listed = event_data(cli_events(cli, repository, "branch", "list"), "branchListEntry")
-        branch_info = {entry["name"]: entry for entry in listed if not entry.get("archived")}
-        if branch_info.keys() != plan.branches.keys() | set(plan.owners.values()):
+        try:
+            copy_lore_store(output / "lore", repository)
+            _, branch_info = inspect_lore_state(cli, repository)
+        except PreflightError as error:
+            report["errors"].append(str(error))
+            return report
+        expected_tips = {}
+        for commit in plan.parents:
+            expected_tips[plan.owners[commit]] = commit
+        expected_tips.update(plan.branches)
+        if branch_info.keys() != expected_tips.keys():
             report["errors"].append("Lore branch names differ from the planned Git branches and internal lines")
             return report
         try:
             hashes, by_hash = discover_revisions(cli, repository, plan.parents,
-                                                 (branch_info[name]["latest"] for name in plan.branches))
+                                                 (entry["latest"] for entry in branch_info.values()))
         except ValueError as error:
             report["errors"].append(str(error))
             return report
         if hashes.keys() != plan.parents.keys():
             report["errors"].append("Lore branches do not reach the complete selected Git graph")
             return report
-        if any(branch_info[name]["latest"] != hashes[tip] for name, tip in plan.branches.items()):
-            report["errors"].append("A Lore branch tip differs from its Git branch tip")
+        if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
+            report["errors"].append("A Lore branch tip differs from its expected Git commit")
         pointers = verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info)
         compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers)
     if not report["errors"]:
@@ -223,12 +274,23 @@ def verify(source, selection, output, cli, all_branches=False):
         return verify_graph(source, selection, output, cli)
     tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
-    manifest = json.loads((output / "mapping.json").read_text(encoding="utf-8"))
+    manifest_path = output / "mapping.json"
+    if manifest_path.is_symlink() or manifest_path.is_junction():
+        raise PreflightError(f"Refusing linked migration state: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
     report = {"status": "fail", "tip": tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
 
     with TemporaryDirectory(prefix="git2lore-verify-") as temporary:
         repository = Path(temporary)
-        shutil.copytree(output / "lore" / ".lore", repository / ".lore")
+        try:
+            copy_lore_store(output / "lore", repository)
+            _, branches = inspect_lore_state(cli, repository)
+        except PreflightError as error:
+            report["errors"].append(str(error))
+            return report
+        if branches.keys() != {"main"}:
+            report["errors"].append("Lore branch names differ from the expected linear main branch")
+            return report
         (branch,) = event_data(cli_events(cli, repository, "branch", "info", "main"), "branchInfo")
         history = cli_events(cli, repository, "revision", "history", str(len(commits) + 1), "--branch", "main")
         entries = event_data(history, "revisionHistoryEntry")[::-1]
