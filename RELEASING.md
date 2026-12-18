@@ -1,26 +1,19 @@
 # Local release preparation
 
-The alpha version is `0.1.0a1`. Build the wheel and source distribution locally and test an installed copy before considering publication.
+The package version lives in `git2lore/__init__.py` (`__version__`) and is read by `pyproject.toml`. The current candidate is `0.1.0a1`. Build the wheel and source distribution from a clean export of the release commit, and test installed copies before considering publication.
 
 ```text
+git archive --format=tar --prefix=git2lore/ <release-commit> | tar -x -C <empty-dir>
+cd <empty-dir>/git2lore
 python -m pip install build twine
 python -m build
-python -m twine check --strict dist/git2lore-0.1.0a1-py3-none-any.whl dist/git2lore-0.1.0a1.tar.gz
+python -m twine check --strict dist/*
 ```
 
-In a separate environment, install `dist/git2lore-0.1.0a1-py3-none-any.whl[lore]`. From outside the checkout, run `git2lore preflight`, `git2lore migrate` and `git2lore verify` against a disposable fixture. Verify one interrupted run and one negative readback as part of the integration suite. The package includes project code and metadata. The optional Lore SDK and its dependencies come from their own distributions, and the standalone executable comes from Epic Games' release assets.
+In a fresh virtual environment outside the checkout, install `dist/git2lore-<version>-py3-none-any.whl[lore]` and, in another, `dist/git2lore-<version>.tar.gz[lore]`. In each, run `pip check`, `git2lore --version`, and `git2lore preflight`, `migrate` and `verify` against a disposable fixture that has an executable file, a merge, an excluded tag and a local LFS object. Run the unit tests from the extracted source distribution to confirm it is self-contained. The package ships only git2lore's own code and metadata. The optional Lore SDK and its dependencies come from their own distributions, and the standalone executable comes from Epic Games' release assets.
 
-The hosted test matrix targets Windows x64, Ubuntu 24.04 x64 and macOS arm64. Linux needs glibc 2.39 or newer for the pinned SDK. The workflow installs the optional SDK, downloads the matching CLI with its pinned hash, runs the product and Phase 0 tests, and builds local distributions. [PyPI platform wheels](https://pypi.org/project/lore-vcs/0.16.0/#files) · [Runner labels](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
+The hosted workflow targets Windows x64, Ubuntu 24.04 x64 and macOS arm64. Linux needs glibc 2.39 or newer for the pinned SDK. The workflow installs the optional SDK, downloads the matching CLI with its pinned hash, runs the product and Phase 0 tests, and builds the distributions. [PyPI platform wheels](https://pypi.org/project/lore-vcs/0.16.0/#files) · [Runner labels](https://docs.github.com/en/actions/reference/runners/github-hosted-runners#standard-github-hosted-runners-for-public-repositories)
 
-For a larger local workload, set `GIT2LORE_STRESS=1` alongside `GIT2LORE_LORE_CLI` and run `python -B -m unittest discover -s tests -v -k streams_large`. The stress case includes a 64 MiB Git blob, a 48 MiB LFS payload and over a thousand paths. Reserve temporary disk space for the fixture, Lore store and readback.
+For a larger local workload, set `GIT2LORE_STRESS=1` alongside `GIT2LORE_LORE_CLI` and run `python -B -m unittest discover -s tests -v -k streams_large`. The stress case includes a 64 MiB executable Git blob, a 48 MiB LFS payload and over a thousand paths. Reserve temporary disk space for the fixture, Lore store and readback.
 
-Before public release, review the actual matrix results, confirm the package name and license with the owner, and inventory the tested limitations. The owner's explicit approval is required for public pushes, publication and announcements.
-
-## Validated local candidate
-
-Source checkpoint `a97bd6652498267aee4c850c54e16eb3f95d0791` produced the `0.1.0a1` wheel and source distribution. Both passed strict Twine checks. The installed wheel passed preflight, migration and standalone readback on Windows x64 and Ubuntu 24.04 x64. On each platform, 23 product tests and two Phase 0 integration tests passed. The Linux stress fixture verified 1,029 paths in the tip snapshot, with 64 MiB and 48 MiB assets. The workflow passed actionlint 1.7.12. The macOS job awaits an authorized runner.
-
-```text
-f8e3989db1d608d590281488d0162517ddb797622010730780c513656416517a  git2lore-0.1.0a1-py3-none-any.whl
-e69d9bd6e962d6a157ad21a56e51b8d82c9d0cad4d57d1673d520bd38e72f030  git2lore-0.1.0a1.tar.gz
-```
+Before publication, the owner must confirm the package name, license, author string and public source URL (for `[project.urls]`), and must explicitly approve any public push, upload or announcement. Recorded candidate artifacts, checksums and the GO/NO-GO decision are in `RELEASE_READINESS.md` in the source repository.
