@@ -9,7 +9,18 @@ from pathlib import Path
 from . import __version__
 from .migrate import migrate
 from .preflight import PreflightError, preflight
+from .process import DEFAULT_TIMEOUT, with_command_timeout
 from .verify import verify
+
+
+def positive_seconds(value):
+    try:
+        seconds = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("enter a positive whole number of seconds") from error
+    if seconds < 1:
+        raise argparse.ArgumentTypeError("enter a positive whole number of seconds")
+    return seconds
 
 
 def main():
@@ -22,6 +33,8 @@ def main():
     for tool in (check, writer, reader):
         tool.add_argument("--source", type=Path, required=True, help="Root of a Git repository")
         tool.add_argument("--tip", required=True, help="Git ref or commit to inspect")
+        tool.add_argument("--command-timeout", type=positive_seconds, default=DEFAULT_TIMEOUT, metavar="SECONDS",
+                          help="Maximum time per Git or Lore CLI invocation (default: %(default)s)")
         tool.add_argument("--all-branches", action="store_true", help="Include all local Git branch tips and their ancestors")
         tool.add_argument("--exclude-tags", action="store_true",
                           help="Migrate without Git tags, which Lore cannot represent, and record them as excluded")
@@ -43,14 +56,15 @@ def main():
     )
 
     try:
-        if args.command == "migrate":
-            plan = migrate(args.source, args.tip, args.output, all_branches=args.all_branches,
-                           resume=args.resume, cli=args.lore, exclude=exclude)
-        elif args.command == "verify":
-            plan = verify(args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
-                          all_branches=args.all_branches, exclude=exclude)
-        else:
-            plan = preflight(args.source, args.tip, all_branches=args.all_branches, exclude=exclude)
+        with with_command_timeout(args.command_timeout):
+            if args.command == "migrate":
+                plan = migrate(args.source, args.tip, args.output, all_branches=args.all_branches,
+                               resume=args.resume, cli=args.lore, exclude=exclude)
+            elif args.command == "verify":
+                plan = verify(args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
+                              all_branches=args.all_branches, exclude=exclude)
+            else:
+                plan = preflight(args.source, args.tip, all_branches=args.all_branches, exclude=exclude)
     except (PreflightError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"git2lore: {error}", file=sys.stderr)
         return 1

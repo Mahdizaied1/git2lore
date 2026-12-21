@@ -63,6 +63,14 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(directory_fingerprint(self.source), before)
         self.assertEqual(list(self.workspace.iterdir()), [self.source])
 
+    def test_requires_positive_command_timeout(self):
+        rejected = self.run_preflight("main", None, "--command-timeout", "0")
+        self.assertEqual(rejected.returncode, 2)
+        self.assertIn("positive whole number", rejected.stderr)
+        accepted = self.run_preflight("main", None, "--command-timeout", "120")
+        self.assertEqual(accepted.returncode, 0, accepted.stderr)
+        self.assertEqual(json.loads(accepted.stdout)["commits"], self.commits)
+
     def test_limits_history_to_selected_tip(self):
         result = self.run_preflight(self.commits[1])
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -603,6 +603,30 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: gi
         self.assertEqual((len(report["revisions"]), report["excluded_signatures"]), (5, 1))
         self.assertEqual(directory_fingerprint(self.source), before)
 
+    def test_resumes_after_interruption_before_lore_initialization(self):
+        script = """
+import os, sys
+from pathlib import Path
+from git2lore import lore_writer
+from git2lore.migrate import migrate
+
+lore_writer.create_repository = lambda settings: os._exit(84)
+migrate(Path(sys.argv[1]), "main", Path(sys.argv[2]))
+"""
+        before = directory_fingerprint(self.source)
+        stopped = subprocess.run([sys.executable, "-B", "-c", script, str(self.source), str(self.output)],
+                                 cwd=ROOT, capture_output=True, encoding="utf-8", timeout=90)
+        self.assertEqual(stopped.returncode, 84, stopped.stderr)
+        self.assertTrue((self.output / "plan.json").is_file())
+        self.assertEqual(list((self.output / "lore").iterdir()), [])
+
+        resumed = self.command("migrate", "--resume", "--lore", LORE_CLI)
+        self.assertEqual(resumed.returncode, 0, resumed.stderr)
+        report = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(len(json.loads(report.stdout)["revisions"]), len(commit_ids(self.source)))
+        self.assertEqual(directory_fingerprint(self.source), before)
+
     def test_resumes_abruptly_stopped_write_and_retains_checkpointed_revision(self):
         source_before = directory_fingerprint(self.source)
         self.interrupt_after_flush(1)

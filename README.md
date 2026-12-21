@@ -26,7 +26,7 @@ git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lor
 
 `migrate` writes `plan.json`, then `lore/` (the Lore repository), and finally `mapping.json`, which maps each Git commit to its Lore revision. `verify` works on a temporary copy of the Lore store and prints a JSON report. It exits with status 1 if any revision, path, byte, mode, metadata entry, branch tip or mapping entry differs. Pass the same selection options (`--tip`, `--all-branches`, `--exclude-tags`, `--exclude-notes`, `--exclude-signatures`, `--exclude-other-refs`) to all three commands. Linear mode migrates one selected tip and refuses a repository that has more than one local branch, so another branch cannot be dropped unnoticed. Use `--all-branches` to migrate every local branch.
 
-To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume independently verifies the revisions already written before appending, and keeps their Lore IDs. It refuses a changed plan or divergent Lore state. If interruption damaged the store while it was being created, keep that directory for diagnosis and start again with a fresh `--output`.
+To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume verifies the revisions already written before appending and preserves their Lore IDs. If the plan exists and the Lore directory is empty, it can initialize the store and continue. A changed plan or divergent store is refused. If the store was partially initialized and cannot be read, keep the directory for diagnosis and start again with a fresh `--output`.
 
 ## What is migrated
 
@@ -58,7 +58,7 @@ Not migrated, and not treated as history: reflogs, hooks, configuration, the ind
 
 ## Resource use
 
-Payloads larger than 8 MiB are streamed through temporary files and Lore's file-backed upload, so memory use stays roughly flat as file sizes grow. `verify` needs temporary disk space for a copy of the Lore store plus the largest materialized snapshot. Each Git and Lore subprocess call has a fixed 60-second timeout, so a single multi-gigabyte blob or snapshot on slow storage can stop a run. The run then fails without touching the source, and the partial output is kept for diagnosis or `--resume`.
+Payloads larger than 8 MiB are streamed through temporary files and Lore's file-backed upload. `verify` batches uncached Git blob reads and hashes the batch in chunks. It needs temporary disk space for a copy of the Lore store, the largest materialized snapshot and one blob batch. The batch is limited to 16 MiB of payloads or one larger blob. Git and Lore CLI calls time out after 60 seconds by default. Pass `--command-timeout <seconds>` to raise the limit for a large repository or slow storage. A timed-out run retains partial output for diagnosis or `--resume`.
 
 ## Development
 

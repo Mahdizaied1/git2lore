@@ -8,6 +8,7 @@ import stat
 from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 
+from .git_source import object_sizes
 from .graph import branch_plan, graph_mapping
 from .lfs import POINTER_LIMIT, parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
@@ -15,6 +16,9 @@ from .preflight import PreflightError, linear_history, read_git, resolve_tip, tr
 from .refs import excluded_refs, record_detached_heads, require_selected_branches
 
 ZERO_HASH = "0" * 64
+BLOB_BATCH_BYTES = 16 * 1024 * 1024
+BLOB_BATCH_OBJECTS = 256
+HASH_CHUNK_BYTES = 256 * 1024
 
 
 def copy_lore_store(lore_dir, target_dir):
@@ -96,27 +100,37 @@ def path_kind(path):
     return "tree" if path.is_dir() else "file"
 
 
-def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, signed, info=None):
+def metadata_digest(value):
+    encoded = json.dumps(value, sort_keys=True, separators=(",", ":")).encode("ascii")
+    return hashlib.sha256(encoded).digest()
+
+
+def compact_metadata(records):
+    return {record["key"]: metadata_digest(record["value"]) for record in records}, len(records)
+
+
+def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, signed, observed=None):
     git_parents, expected, is_signed = git_details(source, commit)
     if is_signed:
         signed.append(commit)
     revision = entry["revision"]
     if (git_parents, entry["parent"]) != parents or entry["revisionNumber"] != number:
         report["errors"].append(f"Revision {number}: unexpected parent chain or revision number")
-    if info is None:
+    if observed is None:
         info = cli_events(cli, repository, "revision", "info", revision)
-    summaries = event_data(info, "revisionInfo")
-    if len(summaries) != 1 or any(summaries[0].get(key) != entry[key] for key in entry):
-        report["errors"].append(f"Revision {number}: Lore history and revision info disagree")
-    records = event_data(info, "metadata")
-    observed = {record["key"]: record["value"] for record in records}
+        summaries = event_data(info, "revisionInfo")
+        if len(summaries) != 1 or any(summaries[0].get(key) != entry[key] for key in entry):
+            report["errors"].append(f"Revision {number}: Lore history and revision info disagree")
+        observed = compact_metadata(event_data(info, "metadata"))
+    actual, count = observed
     expected = {
         key: {"tagName": "numeric" if isinstance(value, int) else "string", "data": value}
         for key, value in expected.items()
     }
     expected["branch"] = {"tagName": "context", "data": branch}
-    mismatched = sorted(key for key in (expected.keys() | observed.keys()) if observed.get(key) != expected.get(key))
-    if mismatched or len(observed) != len(records):
+    expected = {key: metadata_digest(value) for key, value in expected.items()}
+    mismatched = sorted(key for key in (expected.keys() | actual.keys()) if actual.get(key) != expected.get(key))
+    if mismatched or len(actual) != count:
         report["errors"].append(f"Revision {number}: metadata mismatch or duplicate keys {mismatched}")
     return mismatched
 
@@ -138,18 +152,68 @@ def lore_file_info(cli, repository, revision, paths):
     return result
 
 
-def source_digest(source, oid, pointers):
-    # cat-file writes directly to a temporary file so large payloads stay out of Python memory.
-    with TemporaryFile() as blob:
-        read_git(source, "cat-file", "blob", oid, stdout=blob)
-        size = blob.seek(0, os.SEEK_END)
-        blob.seek(0)
-        pointer = parse_pointer(blob.read(POINTER_LIMIT)) if size < POINTER_LIMIT else None
+def digest_blob(stream, oid, size, pointers):
+    if size < POINTER_LIMIT:
+        data = stream.read(size)
+        if len(data) != size:
+            raise PreflightError(f"Git returned an incomplete blob {oid}")
+        pointer = parse_pointer(data)
         if pointer is not None:
             pointers[oid] = pointer
             return bytes.fromhex(pointer.sha256), pointer.size
+        return hashlib.sha256(data).digest(), size
+
+    hasher = hashlib.sha256()
+    remaining = size
+    while remaining:
+        chunk = stream.read(min(HASH_CHUNK_BYTES, remaining))
+        if not chunk:
+            raise PreflightError(f"Git returned an incomplete blob {oid}")
+        hasher.update(chunk)
+        remaining -= len(chunk)
+    return hasher.digest(), size
+
+
+def source_digests(source, objects, pointers):
+    if not objects:
+        return
+    if len(objects) == 1:
+        oid, = objects
+        with TemporaryFile() as blob:
+            read_git(source, "cat-file", "blob", oid, stdout=blob)
+            size = blob.seek(0, os.SEEK_END)
+            blob.seek(0)
+            yield oid, digest_blob(blob, oid, size, pointers)
+        return
+
+    # Bound temporary disk by the batch budget or one large blob, whichever is bigger.
+    sizes = dict(object_sizes(source, objects))
+    batch = []
+    batch_bytes = 0
+    for oid, size in sizes.items():
+        if batch and (len(batch) >= BLOB_BATCH_OBJECTS or batch_bytes + size > BLOB_BATCH_BYTES):
+            yield from digest_batch(source, batch, pointers)
+            batch = []
+            batch_bytes = 0
+        batch.append((oid, size))
+        batch_bytes += size
+    if batch:
+        yield from digest_batch(source, batch, pointers)
+
+
+def digest_batch(source, batch, pointers):
+    request = "".join(f"{oid}\n" for oid, _ in batch).encode("ascii")
+    with TemporaryFile() as blob:
+        read_git(source, "cat-file", "--batch", payload=request, stdout=blob)
         blob.seek(0)
-        return hashlib.file_digest(blob, "sha256").digest(), size
+        for oid, size in batch:
+            header = f"{oid} blob {size}\n".encode("ascii")
+            if blob.read(len(header)) != header:
+                raise PreflightError(f"Git blob {oid} is missing or unreadable")
+            digest = digest_blob(blob, oid, size, pointers)
+            if blob.read(1) != b"\n":
+                raise PreflightError(f"Git returned an incomplete blob {oid}")
+            yield oid, digest
 
 
 def compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number):
@@ -165,6 +229,8 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
         report["errors"].append(f"Revision {number}: materialized paths differ")
     paths = sorted(path for path, blob in expected.items() if blob is not None and seen.get(path) == "file")
     info = lore_file_info(cli, repository, revision, paths)
+    required = {expected[path].oid for path in paths if info.get(path, {}).get("mode") == expected[path].mode}
+    git_digests.update(source_digests(source, sorted(required - git_digests.keys()), pointers))
     mismatched = []
     for path, blob in expected.items():
         if path not in seen:
@@ -176,8 +242,6 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
         if seen[path] != "file" or info.get(path, {}).get("mode") != blob.mode:
             mismatched.append(path)
             continue
-        if blob.oid not in git_digests:
-            git_digests[blob.oid] = source_digest(source, blob.oid, pointers)
         digest, size = git_digests[blob.oid]
         with (repository / PurePosixPath(path)).open("rb") as actual:
             status = os.fstat(actual.fileno())
@@ -218,12 +282,13 @@ def discover_revisions(cli, repository, expected_commits, tips):
             continue
         info = cli_events(cli, repository, "revision", "info", revision)
         (entry,) = event_data(info, "revisionInfo")
-        ids = [item["value"]["data"] for item in event_data(info, "metadata") if item["key"] == "git-commit"]
+        records = event_data(info, "metadata")
+        ids = [item["value"]["data"] for item in records if item["key"] == "git-commit"]
         if (entry["revision"] != revision or len(ids) != 1
                 or ids[0] not in expected_commits or ids[0] in hashes):
             raise ValueError(f"Unexpected or duplicate Git identity at Lore revision {revision}")
         hashes[ids[0]] = revision
-        by_hash[revision] = entry, info
+        by_hash[revision] = entry, compact_metadata(records)
         pending.extend(entry["parent"])
     return hashes, by_hash
 
@@ -237,12 +302,12 @@ def verify_committed_revisions(report, cli, repository, source, plan, hashes, by
         if commit not in hashes:
             continue
         revision = hashes[commit]
-        entry, info = by_hash[revision]
+        entry, observed = by_hash[revision]
         number = max((numbers[parent] for parent in parents), default=0) + 1
         numbers[commit] = number
         lore_parents = [hashes[parent] for parent in parents] + [ZERO_HASH] * (2 - len(parents))
         metadata = compare_metadata(report, cli, repository, source, commit, entry, branch_info[plan.owners[commit]]["id"],
-                                    (list(parents), lore_parents), number, signed, info)
+                                    (list(parents), lore_parents), number, signed, observed)
         files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
         report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
     return pointers, signed

@@ -5,6 +5,8 @@ import subprocess
 from pathlib import Path
 from typing import NamedTuple
 
+from .process import command_timeout
+
 # Lore reads bit 0 of a node's caller-defined mode as the executable bit.
 FILE_MODES = {b"100644": 0o644, b"100755": 0o755}
 
@@ -25,7 +27,10 @@ def read_git(source, *args, payload=None, missing_status=None, stdout=subprocess
     command = ["git", "--no-replace-objects", "-C", str(source), *args]
     operation = " ".join(args)
     try:
-        result = subprocess.run(command, input=payload, stdout=stdout, stderr=subprocess.PIPE, env=environment, timeout=60)
+        result = subprocess.run(
+            command, input=payload, stdout=stdout, stderr=subprocess.PIPE,
+            env=environment, timeout=command_timeout.get(),
+        )
     except FileNotFoundError as error:
         raise PreflightError("Git was not found on PATH") from error
     except subprocess.TimeoutExpired as error:

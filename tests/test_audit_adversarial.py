@@ -410,12 +410,13 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda blob: g
         self.assertEqual(directory_fingerprint(self.source), before_main)
         self.assertEqual(directory_fingerprint(wt), before_wt)
 
-    def test_resume_fails_cleanly_when_lore_dir_lacks_store(self):
+    def test_resume_fails_cleanly_when_nonempty_lore_dir_lacks_store(self):
         pf = self.run_cli("preflight")
         self.assertEqual(pf.returncode, 0, pf.stderr)
         plan = json.loads(pf.stdout)
         self.output.mkdir()
         (self.output / "lore").mkdir()
+        (self.output / "lore" / "unexpected").write_bytes(b"retain this file")
         (self.output / "plan.json").write_text(json.dumps({
             "format": 1, "lore_build": "0.16.0+3224", "all_branches": False,
             "tip": plan["tip"], "branches": {"main": plan["tip"]},
@@ -426,6 +427,8 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda blob: g
         self.assertEqual(res.returncode, 1)
         self.assertIn("Incomplete or damaged Lore store", res.stderr)
         self.assertNotIn("WinError", res.stderr)
+        self.assertEqual((self.output / "lore" / "unexpected").read_bytes(), b"retain this file")
+        self.assertFalse((self.output / "lore" / ".lore").exists())
 
     def test_resume_succeeds_before_lore_dir_and_before_alias_creation(self):
         # Case A: plan.json exists, lore/ was not created yet

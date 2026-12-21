@@ -100,7 +100,8 @@ def check_branch_progress(plan, hashes, branches):
 def recover(source, destination, cli, plan):
     require_cli_version(cli)
     lore = destination / "lore"
-    if not lore.exists():
+    # The process can stop after mkdir and before the native SDK creates any state.
+    if not lore.exists() or (lore.is_dir() and not any(lore.iterdir())):
         return None
     with TemporaryDirectory(prefix="git2lore-resume-") as temporary:
         repository = Path(temporary)

@@ -218,7 +218,7 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
     settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True, sync_data=True)
     try:
         if progress is None:
-            repository.mkdir()
+            repository.mkdir(exist_ok=True)
             created, main = create_repository(settings)
             branch_ids = {"main": main.id}
             branch_tips = {"main": None}

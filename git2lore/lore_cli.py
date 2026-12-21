@@ -3,11 +3,13 @@
 import json
 import subprocess
 
+from .process import command_timeout
+
 LORE_BUILD = "0.16.0+3224"
 
 
 def require_cli_version(cli):
-    observed = subprocess.check_output([str(cli), "--version"], encoding="utf-8", timeout=30).strip()
+    observed = subprocess.check_output([str(cli), "--version"], encoding="utf-8", timeout=command_timeout.get()).strip()
     if observed != f"lore {LORE_BUILD}":
         raise RuntimeError(f"Expected Lore CLI build {LORE_BUILD}, got {observed}")
 
@@ -18,7 +20,7 @@ def cli_events(cli, repository, *command):
         cwd=repository,
         capture_output=True,
         encoding="utf-8",
-        timeout=60,
+        timeout=command_timeout.get(),
     )
     if result.returncode:
         raise RuntimeError(f"Lore CLI {command} failed:\n{result.stdout}{result.stderr}")
