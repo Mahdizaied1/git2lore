@@ -8,23 +8,55 @@ This is an experimental alpha (`0.1.0a1`). It is pinned to Lore `0.16.0` and has
 
 - Python 3.12 or newer and Git 2.43 or newer on `PATH`.
 - For `migrate`: the Lore Python SDK `lore-vcs==0.16.0`, installed by the `lore` extra. Its Linux wheels need glibc 2.39 or newer.
-- For `verify` and `migrate --resume`: the standalone Lore CLI, build `0.16.0+3224`, from the [Lore v0.16.0 release](https://github.com/EpicGames/lore/releases/tag/v0.16.0). From a source checkout or sdist, `python scripts/fetch_lore.py --output <new-path>` downloads it and checks its pinned SHA-256.
+- For `verify`, `migrate --resume`, and `--remote-url`: the standalone Lore CLI, build `0.16.0+3224`, from the [Lore v0.16.0 release](https://github.com/EpicGames/lore/releases/tag/v0.16.0). Run `git2lore fetch-lore --output <new-path>` (works from a wheel install, sdist, or source checkout) to download it and verify its pinned SHA-256.
 
 macOS has not been validated.
+
+## Installation
+
+Always install inside a dedicated Python 3.12 virtual environment. On Windows, prefer the `py -3.12` launcher (because bare `python` on `PATH` may point to an older Python installation).
+
+Windows (PowerShell):
+
+```powershell
+py -3.12 -m venv .venv
+.\.venv\Scripts\Activate.ps1
+python -m pip install "./git2lore-0.1.0a1-py3-none-any.whl[lore]"
+git2lore --version
+git2lore fetch-lore --output .\lore.exe
+```
+
+Linux (bash):
+
+```bash
+python3.12 -m venv .venv
+source .venv/bin/activate
+python -m pip install "./git2lore-0.1.0a1-py3-none-any.whl[lore]"
+git2lore --version
+git2lore fetch-lore --output ./lore
+```
+
+For disposable local server testing, `git2lore fetch-lore --server --output <new-path>` downloads the pinned SHA-256-verified `loreserver 0.16.0` binary (the legacy `python scripts/fetch_lore.py` wrapper remains available in source checkouts and sdists).
 
 ## Usage
 
 ```text
-python -m pip install "./git2lore-0.1.0a1-py3-none-any.whl[lore]"
-git2lore --version
-git2lore preflight --source <git-repo> --tip main
-git2lore migrate   --source <git-repo> --tip main --output <new-dir>
-git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lore-cli>
+git2lore preflight --source <git-repo> --tip main --all-branches
+git2lore migrate   --source <git-repo> --tip main --output <new-dir> --all-branches --archive-excluded --exclude-tags
+git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> --all-branches --archive-excluded --exclude-tags
 ```
 
-`--source` is the repository root (a worktree root or a bare repository). `--output` must be a new path outside the repository, its Git directories, its worktrees and its Git LFS storage. `preflight` performs every source check that `migrate` does and prints the plan as JSON without writing anything. Use the resolved commit ID it reports as `--tip` to pin the same input in later runs.
+`--source` is the repository root (a worktree root or a bare repository). `--output` must be a new path outside the repository, its Git directories, its worktrees and its Git LFS storage. `preflight` performs every source check in one pass—listing all detected exclusions and unsupported conditions together with suggested flags—and prints the plan as JSON without writing anything. Use the resolved commit ID it reports as `--tip` to pin the same input in later runs.
 
-`migrate` writes `plan.json`, then `lore/` (the Lore repository), and finally `mapping.json`, which maps each Git commit to its Lore revision. `verify` works on a temporary copy of the Lore store and prints a JSON report. It exits with status 1 if any revision, path, byte, mode, metadata entry, branch tip or mapping entry differs. Pass the same selection options (`--tip`, `--all-branches`, `--exclude-tags`, `--exclude-notes`, `--exclude-signatures`, `--exclude-other-refs`) to all three commands. Linear mode migrates one selected tip and refuses a repository that has more than one local branch, so another branch cannot be dropped unnoticed. Use `--all-branches` to migrate every local branch.
+`migrate` writes `plan.json`, then `lore/` (the Lore repository), and finally `mapping.json`, which maps each Git commit to its Lore revision. `verify` works on a temporary copy of the Lore store and prints a JSON report. It exits with status 1 if any revision, path, byte, mode, metadata entry, branch tip or mapping entry differs—and explains when a destination branch has advanced past the migrated revision with native Lore commits. Pass the same selection options (`--tip`, `--all-branches`, `--include-remote`, `--exclude-tags`, `--exclude-notes`, `--exclude-signatures`, `--exclude-other-refs`, `--archive-excluded`) to all three commands. Linear mode migrates one selected tip and refuses a repository that has more than one local branch, so another branch cannot be dropped unnoticed. Use `--all-branches` to migrate every local branch.
+
+### Local versus remote-tracking branches
+
+A fresh `git clone` typically creates only one local branch (for example `main` or `master`), leaving other upstream branches under `refs/remotes/origin/*`. You have three explicit choices:
+
+- **Migrate them read-only without modifying Git:** pass `--all-branches --include-remote origin` (and `--exclude-other-refs` for `origin/HEAD` or other refs). git2lore includes every non-symbolic `refs/remotes/origin/<branch>` alongside local branches, refuses divergent local/remote tips or name collisions, and leaves the source Git repository unchanged.
+- **Create local tracking branches first:** run `git branch <name> origin/<name>` in the clone if you prefer to choose individual branches locally.
+- **Omit them explicitly:** pass `--exclude-other-refs` to record their names and target IDs in `plan.json` and `mapping.json`.
 
 To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume verifies the revisions already written before appending and preserves their Lore IDs. If the plan exists and the Lore directory is empty, it can initialize the store and continue. A changed plan or divergent store is refused. If the store was partially initialized and cannot be read, keep the directory for diagnosis and start again with a fresh `--output`.
 
@@ -52,7 +84,7 @@ git2lore verify  --source <git-repo> --tip main --output <new-dir> --lore <lore-
 
 Pass `--progress` to emit throttled stage updates to `stderr` while keeping `stdout` pure JSON (automatic on interactive TTYs), or `--quiet` to suppress them.
 
-To resume an interrupted local write or interrupted branch push, rerun `migrate` with the same options plus `--resume`. Only remote branches that are empty or already at the exact target revision are skipped or updated. To download the pinned `loreserver` binary (`0.16.0`) for disposable local testing, run `python scripts/fetch_lore.py --server --output <new-path>`.
+To resume an interrupted local write or interrupted branch push, rerun `migrate` with the same options plus `--resume`. Only remote branches that are empty or already at the exact target revision are skipped or updated. To download the pinned `loreserver` binary (`0.16.0`) for disposable local testing, run `git2lore fetch-lore --server --output <new-path>`.
 
 ## What is migrated
 
@@ -93,8 +125,8 @@ Payloads larger than 8 MiB are streamed through temporary files and Lore's file-
 From a checkout with the `lore` extra installed:
 
 ```text
-python scripts/fetch_lore.py --output <new-cli-path>
-python scripts/fetch_lore.py --server --output <new-server-path>
+git2lore fetch-lore --output <new-cli-path>
+git2lore fetch-lore --server --output <new-server-path>
 GIT2LORE_LORE_CLI=<new-cli-path> GIT2LORE_LORE_SERVER=<new-server-path> python -B -m unittest discover -s tests -v
 python -B experiments/phase0/test_phase0.py --lore <new-cli-path>
 ```

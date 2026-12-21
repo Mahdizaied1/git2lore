@@ -97,42 +97,71 @@ def read_refs(source):
     return found
 
 
-def excluded_refs(source, exclude=frozenset()):
-    """Refuse unmigrated refs unless the caller excludes them, and return the recorded refs."""
+def audit_refs(source, exclude=frozenset(), included_remote_refs=frozenset()):
+    """Inspect all refs without aborting early, returning (recorded, issues, suggested_flags)."""
     found = read_refs(source)
+    issues = []
+    suggested_flags = []
     replace = sorted(name for name in found if name.startswith("refs/replace/"))
     if replace:
-        raise PreflightError(
+        issues.append(
             f"Git replace refs can override objects; found {len(replace)} such as {replace[0]}. "
             "Use a repository without refs/replace"
         )
     for kind, prefix in EXCLUDABLE_REFS.items():
         refs = sorted(name for name in found if name.startswith(prefix))
         if refs and kind not in exclude:
-            raise PreflightError(
+            issues.append(
                 f"Lore cannot represent Git {kind}; found {len(refs)} such as {refs[0]}. "
                 f"Pass --exclude-{kind} to migrate without them and record them in plan.json and mapping.json"
             )
+            suggested_flags.append(f"--exclude-{kind}")
     other = sorted(
         name for name in found
         if not name.startswith(("refs/heads/", "refs/tags/", "refs/notes/"))
+        and name not in included_remote_refs
     )
     if other and "other-refs" not in exclude:
-        raise PreflightError(
-            f"Git has refs outside local branches; found {len(other)} such as {other[0]}. "
+        local_names = {name[len("refs/heads/"):] for name in found if name.startswith("refs/heads/")}
+        extra_remotes = []
+        for name in other:
+            if not name.startswith("refs/remotes/"):
+                continue
+            parts = name.split("/", 3)
+            if len(parts) == 4 and parts[3] != "HEAD" and parts[3] not in local_names:
+                extra_remotes.append((parts[2], name))
+        extra_hint = ""
+        if extra_remotes:
+            first_remote, first_ref = extra_remotes[0]
+            extra_hint = (
+                f" (including {len(extra_remotes)} remote-tracking branch(es) without local branches, "
+                f"e.g. {first_ref}; pass --all-branches --include-remote {first_remote} to migrate them "
+                "read-only without modifying Git, or --exclude-other-refs to omit and record them)"
+            )
+        issues.append(
+            f"Git has refs outside local branches; found {len(other)} such as {other[0]}{extra_hint}. "
             "Pass --exclude-other-refs to migrate without them and record them in plan.json and mapping.json"
         )
+        suggested_flags.append("--exclude-other-refs")
     recorded = {
         name: oid for name, oid in found.items()
         if name.startswith(("refs/tags/", "refs/notes/")) or name in other
     }
-    return dict(sorted(recorded.items()))
+    return dict(sorted(recorded.items())), issues, suggested_flags
 
 
-def require_selected_branches(source, all_branches):
-    """Refuse linear mode when another local branch name would be omitted."""
+def excluded_refs(source, exclude=frozenset(), included_remote_refs=frozenset()):
+    """Refuse unmigrated refs unless the caller excludes them, and return the recorded refs."""
+    recorded, issues, _ = audit_refs(source, exclude, included_remote_refs)
+    if issues:
+        raise PreflightError(issues[0])
+    return recorded
+
+
+def check_selected_branches(source, all_branches):
+    """Return (issue, suggested_flag) if linear mode would omit extra local branches."""
     if all_branches:
-        return
+        return None, None
     raw = read_git(source, "for-each-ref", "--format=%(refname:strip=2)", "refs/heads/")
     branches = []
     for name in raw.splitlines():
@@ -142,14 +171,23 @@ def require_selected_branches(source, all_branches):
             raise PreflightError(f"Git branch name is outside UTF-8: {name!r}") from error
     if len(branches) > 1:
         branches.sort()
-        raise PreflightError(
+        return (
             f"Linear mode migrates one local branch, but found {len(branches)} such as {branches[0]!r}. "
-            "Pass --all-branches to migrate every local branch"
+            "Pass --all-branches to migrate every local branch",
+            "--all-branches",
         )
+    return None, None
 
 
-def record_detached_heads(source, commits, excluded, exclude):
-    """Account for detached worktree tips that the selected graph does not reach."""
+def require_selected_branches(source, all_branches):
+    """Refuse linear mode when another local branch name would be omitted."""
+    issue, _ = check_selected_branches(source, all_branches)
+    if issue is not None:
+        raise PreflightError(issue)
+
+
+def check_detached_heads(source, commits, excluded, exclude):
+    """Check detached worktree tips; return (issue, suggested_flag) when unexcluded."""
     heads = []
     worktrees = read_git(source, "worktree", "list", "--porcelain", "-z")
     for record in worktrees.split(b"\0\0"):
@@ -164,8 +202,17 @@ def record_detached_heads(source, commits, excluded, exclude):
             heads.append(commit)
     if heads:
         if "other-refs" not in exclude:
-            raise PreflightError(
+            return (
                 f"Git worktree detached HEAD {heads[0]} is outside the selected history. "
-                "Include it in the selected history or pass --exclude-other-refs to record its omission"
+                "Include it in the selected history or pass --exclude-other-refs to record its omission",
+                "--exclude-other-refs",
             )
         excluded["detached HEAD"] = heads[0] if len(heads) == 1 else sorted(heads)
+    return None, None
+
+
+def record_detached_heads(source, commits, excluded, exclude):
+    """Account for detached worktree tips that the selected graph does not reach."""
+    issue, _ = check_detached_heads(source, commits, excluded, exclude)
+    if issue is not None:
+        raise PreflightError(issue)

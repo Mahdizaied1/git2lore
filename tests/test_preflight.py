@@ -272,13 +272,86 @@ class PreflightTest(unittest.TestCase):
 
     def test_help_commands_document_remote_auth_and_progress(self):
         for args, needles in (
-            (["--help"], ("preflight", "migrate", "verify", "grpcs://")),
-            (["preflight", "--help"], ("--exclude-other-refs", "--command-timeout")),
-            (["migrate", "--help"], ("--remote-url", "--ca-cert", "--access-token-file", "--progress", "--quiet")),
-            (["verify", "--help"], ("--remote-url", "--ca-cert", "--access-token-file", "--progress", "--quiet")),
+            (["--help"], ("fetch-lore", "preflight", "migrate", "verify", "grpcs://")),
+            (["fetch-lore", "--help"], ("--output", "--server")),
+            (["preflight", "--help"], ("--include-remote", "--exclude-other-refs", "--command-timeout")),
+            (["migrate", "--help"], ("--include-remote", "--remote-url", "--ca-cert", "--access-token-file", "--progress", "--quiet")),
+            (["verify", "--help"], ("--include-remote", "--remote-url", "--ca-cert", "--access-token-file", "--progress", "--quiet")),
         ):
             res = subprocess.run([sys.executable, "-B", "-m", "git2lore", *args],
                                  cwd=REPOSITORY, capture_output=True, text=True, timeout=30)
             self.assertEqual(res.returncode, 0, res.stderr)
             for needle in needles:
                 self.assertIn(needle, res.stdout)
+        # Ensure top-level epilog pairs --archive-excluded consistently across migrate and verify.
+        top = subprocess.run([sys.executable, "-B", "-m", "git2lore", "--help"],
+                             cwd=REPOSITORY, capture_output=True, text=True, timeout=30).stdout
+        migrate_line = next(ln for ln in top.splitlines() if "--archive-excluded" in ln and "migrate" in ln)
+        verify_line = next(ln for ln in top.splitlines() if "git2lore verify" in ln)
+        self.assertIn("--archive-excluded", migrate_line)
+        self.assertIn("--archive-excluded", verify_line)
+
+    def test_reports_all_missing_exclusions_and_hard_issues_in_one_pass(self):
+        signed = sign_commit(self.source, self.commits[1], *PGP_SIGNATURE)
+        tip = self.commit_tree("After signed", self.tree, signed)
+        git(self.source, "update-ref", "refs/heads/main", tip)
+        git(self.source, "branch", "side", self.commits[0])
+        git(self.source, "tag", "v1.0", self.commits[0])
+        git(self.source, "update-ref", "ORIG_HEAD", self.commits[0])
+        git(self.source, "update-ref", "refs/remotes/origin/upstream-only", self.commits[0])
+
+        res = self.run_preflight("main")
+        self.assert_rejected(
+            res,
+            "Preflight found",
+            "Git tags",
+            "refs outside local branches",
+            "upstream-only",
+            "--include-remote origin",
+            "Linear mode migrates one local branch",
+            f"Commit {signed} is signed (gpgsig)",
+            "Suggested flags:",
+            "--exclude-tags",
+            "--exclude-other-refs",
+            "--all-branches",
+            "--exclude-signatures",
+        )
+
+        # Mixed excludable + hard unsupported feature (symlink) also reported together.
+        blob = git(self.source, "rev-parse", "HEAD:stable.txt").strip()
+        sym_tree = git(self.source, "mktree", "-z", payload=b"120000 blob " + blob + b"\tlink\0").decode("ascii").strip()
+        sym_commit = self.commit_tree("Add symlink", sym_tree, tip)
+        git(self.source, "update-ref", "refs/heads/main", sym_commit)
+        mixed = self.run_preflight("main", None, "--all-branches")
+        self.assert_rejected(mixed, "Preflight found", "Git tags", "120000", "Additional unsupported Git conditions")
+
+    def test_include_remote_adds_unbranched_refs_read_only_and_refuses_conflicts(self):
+        side = self.commit_tree("Remote only commit", self.tree, self.commits[0])
+        git(self.source, "update-ref", "refs/remotes/origin/main", self.commits[-1])
+        git(self.source, "update-ref", "refs/remotes/origin/3.x", side)
+        git(self.source, "symbolic-ref", "refs/remotes/origin/HEAD", "refs/remotes/origin/main")
+
+        # Requires --all-branches
+        self.assert_rejected(self.run_preflight("main", None, "--include-remote", "origin"), "Pass --all-branches with --include-remote")
+        # Unknown remote refused
+        self.assert_rejected(self.run_preflight("main", None, "--all-branches", "--include-remote", "nope"), "no remote-tracking branches")
+
+        before = directory_fingerprint(self.source)
+        res = self.run_preflight("main", None, "--all-branches", "--include-remote", "origin", "--exclude-other-refs")
+        self.assertEqual(res.returncode, 0, res.stderr)
+        plan = json.loads(res.stdout)
+        self.assertEqual(plan["include_remote"], "origin")
+        self.assertEqual(plan["branches"], {"3.x": side, "main": self.commits[-1]})
+        self.assertIn(side, plan["commits"])
+        # Symref origin/HEAD stays accounted for under excluded_refs; included refs/remotes/origin/3.x does not.
+        self.assertIn("refs/remotes/origin/HEAD", plan["excluded_refs"])
+        self.assertNotIn("refs/remotes/origin/3.x", plan["excluded_refs"])
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        # Divergent local vs remote tip must be refused explicitly
+        git(self.source, "update-ref", "refs/remotes/origin/main", self.commits[0])
+        self.assert_rejected(
+            self.run_preflight("main", None, "--all-branches", "--include-remote", "origin", "--exclude-other-refs"),
+            "diverges from local branch",
+            "refs/remotes/origin/main",
+        )

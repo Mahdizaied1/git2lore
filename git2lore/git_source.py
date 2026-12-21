@@ -36,8 +36,8 @@ def read_metadata(source, commit, exclude=frozenset()):
     return parse_commit(source, commit, exclude)[0]
 
 
-def parse_commit_bytes(commit, raw, exclude=frozenset()):
-    """Parse raw Git commit bytes into Lore metadata and whether a signature was dropped."""
+def parse_commit_bytes(commit, raw, exclude=frozenset(), *, allow_missing_signature_opt_in=False):
+    """Parse raw Git commit bytes into Lore metadata and signature info."""
     if len(raw) > MAX_GIT_METADATA_BYTES or b"\0" in raw:
         raise PreflightError(f"Commit {commit} has oversized metadata or contains a NUL byte")
     try:
@@ -47,6 +47,7 @@ def parse_commit_bytes(commit, raw, exclude=frozenset()):
 
     fields = {}
     key = None
+    first_sig_key = None
     for header in headers.split("\n"):
         # Signature headers continue on lines that begin with a space.
         if header.startswith(" ") and key in SIGNATURE_HEADERS:
@@ -55,12 +56,14 @@ def parse_commit_bytes(commit, raw, exclude=frozenset()):
         if key == "parent":
             continue
         if key in SIGNATURE_HEADERS and key not in fields:
-            if "signatures" not in exclude:
+            if "signatures" not in exclude and not allow_missing_signature_opt_in:
                 raise PreflightError(
                     f"Commit {commit} is signed ({key}), and Lore cannot carry Git signatures. "
                     "Pass --exclude-signatures to migrate without them and record the signed commits "
                     "in plan.json and mapping.json"
                 )
+            if first_sig_key is None:
+                first_sig_key = key
             fields[key] = None
             continue
         if key not in {"tree", "author", "committer"} or key in fields:
@@ -75,7 +78,7 @@ def parse_commit_bytes(commit, raw, exclude=frozenset()):
     if len(seconds) > 16 or not 0 < int(seconds) * 1000 < 2**63:
         raise PreflightError(f"Commit {commit} has a committer timestamp outside the supported range")
 
-    return {
+    metadata = {
         "message": message,
         "timestamp": int(seconds) * 1000,
         "created-by": author[1],
@@ -83,7 +86,10 @@ def parse_commit_bytes(commit, raw, exclude=frozenset()):
         "git-commit": commit,
         "git-author": fields["author"],
         "git-committer": fields["committer"],
-    }, not SIGNATURE_HEADERS.isdisjoint(fields)
+    }
+    if allow_missing_signature_opt_in:
+        return metadata, first_sig_key
+    return metadata, first_sig_key is not None
 
 
 def parse_commit(source, commit, exclude=frozenset()):
@@ -92,7 +98,7 @@ def parse_commit(source, commit, exclude=frozenset()):
     return parse_commit_bytes(commit, raw, exclude)
 
 
-def read_commits_batch(source, commits, exclude=frozenset()):
+def read_commits_batch(source, commits, exclude=frozenset(), *, allow_missing_signature_opt_in=False, issues=None):
     """Batch-read and validate commit objects via git cat-file --batch."""
     commit_list = list(commits)
     parsed = {}
@@ -114,7 +120,18 @@ def read_commits_batch(source, commits, exclude=frozenset()):
             raw = response.read(size)
             if len(raw) != size or response.read(1) != b"\n":
                 raise PreflightError(f"Git returned an incomplete commit {commit}")
-            parsed[commit] = parse_commit_bytes(commit, raw, exclude)
+            if issues is None:
+                parsed[commit] = parse_commit_bytes(
+                    commit, raw, exclude, allow_missing_signature_opt_in=allow_missing_signature_opt_in,
+                )
+            else:
+                try:
+                    parsed[commit] = parse_commit_bytes(
+                        commit, raw, exclude, allow_missing_signature_opt_in=allow_missing_signature_opt_in,
+                    )
+                except PreflightError as error:
+                    issues.append(str(error))
+                    parsed[commit] = (None, None)
     return parsed
 
 
@@ -202,37 +219,94 @@ def validate_blobs(source, commit, current, checked, lfs_storage):
         _flush_blob_checks(source, unchecked, checked, lfs_storage)
 
 
-def inspect_commits(source, commits, lfs_storage, exclude=frozenset()):
+def inspect_commits(source, commits, lfs_storage, exclude=frozenset(), *, issues=None, suggested_flags=None):
     checked = CheckedBlobs({}, {})
-    parsed = read_commits_batch(source, commits.keys(), exclude)
+    collect = issues is not None
+    parsed = read_commits_batch(
+        source, commits.keys(), exclude,
+        allow_missing_signature_opt_in=collect,
+        issues=issues,
+    )
+    first_signed = None
+    first_sig_key = None
     previous_paths = {}
     previous_commit = None
     unchecked = {}
     for commit, parents in commits.items():
         parent = parents[0] if parents else None
         if parent != previous_commit:
-            previous_paths = portable_paths(read_snapshot(source, parent), parent) if parent else {}
-        current = read_snapshot(source, commit)
-        paths = portable_paths(current, commit)
-        validate_transition(commit, previous_paths, paths)
-        metadata, is_signed = parsed[commit]
-        checked.metadata[commit] = metadata
-        if is_signed:
+            try:
+                previous_paths = portable_paths(read_snapshot(source, parent), parent) if parent else {}
+            except PreflightError as error:
+                if not collect:
+                    raise
+                previous_paths = {}
+                if len(issues) < 20:
+                    issues.append(str(error))
+        try:
+            current = read_snapshot(source, commit)
+            paths = portable_paths(current, commit)
+            if previous_paths:
+                validate_transition(commit, previous_paths, paths)
+        except PreflightError as error:
+            if not collect:
+                raise
+            current = {}
+            paths = {}
+            if len(issues) < 20:
+                issues.append(str(error))
+        metadata, sig_info = parsed[commit]
+        if metadata is not None:
+            checked.metadata[commit] = metadata
+        if collect:
+            if sig_info is not None:
+                checked.signed.append(commit)
+                if first_signed is None:
+                    first_signed = commit
+                    first_sig_key = sig_info
+        elif sig_info:
             checked.signed.append(commit)
         for path, blob in current.items():
             if blob is not None and blob.oid not in checked.sizes and blob.oid not in unchecked:
                 unchecked[blob.oid] = (commit, path)
                 if len(unchecked) >= BLOB_CHECK_BATCH_SIZE:
-                    _flush_blob_checks(source, unchecked, checked, lfs_storage)
+                    if not collect:
+                        _flush_blob_checks(source, unchecked, checked, lfs_storage)
+                    else:
+                        try:
+                            _flush_blob_checks(source, unchecked, checked, lfs_storage)
+                        except PreflightError as error:
+                            unchecked.clear()
+                            if len(issues) < 20:
+                                issues.append(str(error))
         previous_paths = paths
         previous_commit = commit
     if unchecked:
-        _flush_blob_checks(source, unchecked, checked, lfs_storage)
+        if not collect:
+            _flush_blob_checks(source, unchecked, checked, lfs_storage)
+        else:
+            try:
+                _flush_blob_checks(source, unchecked, checked, lfs_storage)
+            except PreflightError as error:
+                unchecked.clear()
+                if len(issues) < 20:
+                    issues.append(str(error))
+    if collect and first_signed is not None and "signatures" not in exclude:
+        count = len(checked.signed)
+        noun = "commit is" if count == 1 else f"commits are"
+        issues.append(
+            f"Commit {first_signed} is signed ({first_sig_key}), and Lore cannot carry Git signatures"
+            + (f" ({count} signed {noun} in the selected history)" if count > 1 else "")
+            + ". Pass --exclude-signatures to migrate without them and record the signed commits "
+            "in plan.json and mapping.json"
+        )
+        if suggested_flags is not None:
+            suggested_flags.append("--exclude-signatures")
     return checked
 
 
-def inspect_source(source, selection, lfs_storage, exclude=frozenset()):
+def inspect_source(source, selection, lfs_storage, exclude=frozenset(), *, issues=None, suggested_flags=None):
     tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
     parents = {commit: commits[max(0, index - 1):index] for index, commit in enumerate(commits)}
-    return tip, commits, inspect_commits(source, parents, lfs_storage, exclude)
+    return tip, commits, inspect_commits(source, parents, lfs_storage, exclude, issues=issues, suggested_flags=suggested_flags)

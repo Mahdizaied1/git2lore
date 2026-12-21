@@ -60,11 +60,13 @@ def write_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def saved_plan(plan, all_branches, pointers, excluded, signed, remote_url=None, archive_excluded=False):
+def saved_plan(plan, all_branches, pointers, excluded, signed, remote_url=None, archive_excluded=False, include_remote=None):
     record = {
         "format": 1, "lore_build": LORE_BUILD, "all_branches": all_branches, "tip": plan.tip,
         "branches": plan.branches, "commits": list(plan.parents), "lfs": provenance(pointers),
     }
+    if include_remote is not None:
+        record["include_remote"] = include_remote
     if excluded:
         record["excluded_refs"] = excluded
     if signed:

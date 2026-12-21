@@ -6,13 +6,12 @@ import os
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from .git_source import inspect_commits, inspect_source, read_snapshot
-from .graph import branch_plan, graph_mapping, linear_plan
+from .git_source import read_snapshot
+from .graph import graph_mapping
 from .lfs import lfs_storage_root, provenance, read_local_object, stage_local_object
 from .lore_cli import require_cli_version
-from .preflight import PreflightError, read_git, resolve_tip
+from .preflight import PreflightError, collect_preflight, read_git
 from .recovery import output_lock, recover, saved_plan, write_json
-from .refs import excluded_refs, record_detached_heads, require_selected_branches
 from .sidecar import ARCHIVE_DIR, archive_summary, verify_excluded_archive, write_excluded_archive
 
 BUFFER_LIMIT = 8 * 1024 * 1024
@@ -61,10 +60,13 @@ def migration_mapping(plan, hashes, all_branches, pointers, excluded, signed,
     return mapping
 
 
-def _recovery_hint(source, selection, destination, all_branches, exclude, remote_url, archive_excluded=False):
+def _recovery_hint(source, selection, destination, all_branches, exclude, remote_url,
+                   archive_excluded=False, include_remote=None):
     parts = ["git2lore migrate", f"--source {source}", f"--tip {selection}", f"--output {destination}", "--resume", "--lore <lore-cli>"]
     if all_branches:
         parts.append("--all-branches")
+    if include_remote is not None:
+        parts.append(f"--include-remote {include_remote}")
     for kind in sorted(exclude):
         parts.append(f"--exclude-{kind}")
     if archive_excluded:
@@ -76,7 +78,7 @@ def _recovery_hint(source, selection, destination, all_branches, exclude, remote
 
 def migrate(source, selection, destination, all_branches=False, resume=False, cli=None,
             exclude=frozenset(), remote_url=None, remote_auth=None, on_progress=None,
-            remote_retries=3, remote_retry_delay=1.0, archive_excluded=False):
+            remote_retries=3, remote_retry_delay=1.0, archive_excluded=False, include_remote=None):
     from .remote import (
         expected_branch_tips,
         inspect_remote_branches,
@@ -117,19 +119,11 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     if resume and not (destination / "plan.json").is_file():
         raise PreflightError("Resume requires the original plan.json produced by migrate")
     lfs_root = lfs_storage_root(source)
-    lfs_storage = (lfs_root / "objects").resolve()
     if destination.is_relative_to(lfs_root) or lfs_root.is_relative_to(destination):
         raise PreflightError("Output must be outside the source Git LFS cache")
-    resolve_tip(source, selection)
-    excluded = excluded_refs(source, exclude)
-    require_selected_branches(source, all_branches)
-    if all_branches:
-        plan = branch_plan(source, selection)
-        checked = inspect_commits(source, plan.parents, lfs_storage, exclude)
-    else:
-        tip, commits, checked = inspect_source(source, selection, lfs_storage, exclude)
-        plan = linear_plan(tip, commits)
-    record_detached_heads(source, plan.parents, excluded, exclude)
+    plan, checked, excluded, lfs_storage = collect_preflight(
+        source, selection, all_branches=all_branches, exclude=exclude, include_remote=include_remote,
+    )
     require_sdk_version()
     pointers = checked.pointers
     signed = checked.signed
@@ -160,6 +154,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
         record = saved_plan(
             plan, all_branches, pointers, excluded, signed,
             remote_url=normalized_remote, archive_excluded=archive_excluded,
+            include_remote=include_remote,
         )
         progress = None
         if resume:
@@ -267,7 +262,10 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
             write_json(manifest, mapping)
         except (LoreError, RuntimeError, OSError, PreflightError) as error:
             detail = redact_secrets(str(error), remote_auth)
-            hint = _recovery_hint(source, selection, destination, all_branches, exclude, normalized_remote, archive_excluded)
+            hint = _recovery_hint(
+                source, selection, destination, all_branches, exclude, normalized_remote,
+                archive_excluded, include_remote=include_remote,
+            )
             raise PreflightError(
                 f"Migration failed. Incomplete output remains at {destination}\n"
                 f"{detail}\n"

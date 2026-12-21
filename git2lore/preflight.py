@@ -107,26 +107,86 @@ def resolve_tip(source: Path, selection: str):
     return resolved.decode("ascii").strip()
 
 
-def preflight(source: Path, selection: str, all_branches: bool = False, exclude=frozenset()):
-    """Validate a Git selection and return its resolved tip and commit IDs."""
+def format_preflight_issues(issues, suggested_flags):
+    """Format single or multi-issue preflight reports while keeping single issues verbatim."""
+    unique_issues = list(dict.fromkeys(issues))
+    if len(unique_issues) == 1:
+        return unique_issues[0]
+    lines = [f"Preflight found {len(unique_issues)} issues:"]
+    for index, message in enumerate(unique_issues, start=1):
+        lines.append(f"  {index}. {message}")
+    unique_flags = list(dict.fromkeys(suggested_flags))
+    if unique_flags:
+        lines.append(f"Suggested flags: {' '.join(unique_flags)}")
+    if any(not any(flag in message for flag in ("--exclude-", "--all-branches")) for message in unique_issues):
+        lines.append("Additional unsupported Git conditions above must be resolved before migration.")
+    return "\n".join(lines)
+
+
+def collect_preflight(source: Path, selection: str, all_branches: bool = False, exclude=frozenset(), include_remote=None):
+    """Validate a Git selection in one pass, raising one consolidated PreflightError if anything fails."""
     from .git_source import inspect_commits, inspect_source
-    from .graph import branch_plan
-    from .lfs import lfs_objects, provenance
-    from .refs import excluded_refs, record_detached_heads, require_selected_branches
+    from .graph import branch_plan, linear_plan, remote_tracking_branches
+    from .lfs import lfs_objects
+    from .refs import audit_refs, check_detached_heads, check_selected_branches
+
+    if include_remote is not None and not all_branches:
+        raise PreflightError("Pass --all-branches with --include-remote")
 
     source = source.resolve()
     tip = resolve_tip(source, selection)
-    excluded = excluded_refs(source, exclude)
-    require_selected_branches(source, all_branches)
+    included_remote_refs = frozenset()
+    if include_remote is not None:
+        _, included_remote_refs = remote_tracking_branches(source, include_remote)
+
+    issues = []
+    suggested_flags = []
+    excluded, ref_issues, ref_flags = audit_refs(source, exclude, included_remote_refs)
+    issues.extend(ref_issues)
+    suggested_flags.extend(ref_flags)
+
+    branch_issue, branch_flag = check_selected_branches(source, all_branches)
+    if branch_issue is not None:
+        issues.append(branch_issue)
+        suggested_flags.append(branch_flag)
+
     lfs_storage = lfs_objects(source)
+    plan = None
+    checked = None
+    try:
+        if all_branches:
+            plan = branch_plan(source, selection, include_remote=include_remote)
+            checked = inspect_commits(source, plan.parents, lfs_storage, exclude, issues=issues, suggested_flags=suggested_flags)
+            commit_set = set(plan.parents)
+        else:
+            tip, commits, checked = inspect_source(source, selection, lfs_storage, exclude, issues=issues, suggested_flags=suggested_flags)
+            plan = linear_plan(tip, commits)
+            commit_set = set(commits)
+        detached_issue, detached_flag = check_detached_heads(source, commit_set, excluded, exclude)
+        if detached_issue is not None:
+            issues.append(detached_issue)
+            suggested_flags.append(detached_flag)
+    except PreflightError as error:
+        issues.append(str(error))
+
+    if issues:
+        raise PreflightError(format_preflight_issues(issues, suggested_flags))
+    return plan, checked, excluded, lfs_storage
+
+
+def preflight(source: Path, selection: str, all_branches: bool = False, exclude=frozenset(), include_remote=None):
+    """Validate a Git selection and return its resolved tip and commit IDs."""
+    from .lfs import provenance
+
+    plan, checked, excluded, _ = collect_preflight(
+        source, selection, all_branches=all_branches, exclude=exclude, include_remote=include_remote,
+    )
     if all_branches:
-        plan = branch_plan(source, selection)
-        checked = inspect_commits(source, plan.parents, lfs_storage, exclude)
         result = {"tip": plan.tip, "branches": plan.branches, "commits": list(plan.parents)}
+        if plan.include_remote is not None:
+            result["include_remote"] = plan.include_remote
     else:
-        tip, commits, checked = inspect_source(source, selection, lfs_storage, exclude)
-        result = {"tip": tip, "commits": commits}
-    record_detached_heads(source, set(result["commits"]), excluded, exclude)
+        result = {"tip": plan.tip, "commits": list(plan.parents)}
     if checked.pointers:
         result["lfs"] = provenance(checked.pointers)
     if excluded:

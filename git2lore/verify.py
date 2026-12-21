@@ -383,10 +383,30 @@ def compare_mapping(report, actual, expected, pointers, excluded, signed, exclud
                 report["excluded_archive_verified"] = True
 
 
+def _manifest_branch_tips(manifest):
+    if not isinstance(manifest, dict):
+        return {}
+    if "branches" in manifest and isinstance(manifest["branches"], dict):
+        return {
+            name: entry["lore"]
+            for name, entry in manifest["branches"].items()
+            if isinstance(entry, dict) and isinstance(entry.get("lore"), str)
+        }
+    revs = manifest.get("revisions")
+    if isinstance(revs, list) and revs and isinstance(revs[-1], dict) and isinstance(revs[-1].get("lore"), str):
+        return {"main": revs[-1]["lore"]}
+    return {}
+
+
 def discover_revisions(cli, repository, expected_commits, tips, *, offline=True, remote=False,
                        auth=None, fast_local=False, service_env=None, remote_retries=0,
-                       remote_retry_delay=1.0, on_retry=None):
+                       remote_retry_delay=1.0, on_retry=None, branch_tips=None,
+                       manifest_tips=None, target_label="Lore"):
     """Find the persisted Git identities by following native Lore parent hashes."""
+    tip_to_branches = {}
+    if branch_tips:
+        for name, tip_hash in branch_tips.items():
+            tip_to_branches.setdefault(tip_hash, []).append(name)
     pending = list(tips)
     by_hash = {}
     hashes = {}
@@ -403,8 +423,42 @@ def discover_revisions(cli, repository, expected_commits, tips, *, offline=True,
         (entry,) = event_data(info, "revisionInfo")
         records = event_data(info, "metadata")
         ids = [item["value"]["data"] for item in records if item["key"] == "git-commit"]
-        if (entry["revision"] != revision or len(ids) != 1
-                or ids[0] not in expected_commits or ids[0] in hashes):
+        if entry["revision"] != revision:
+            raise ValueError(f"Unexpected or duplicate Git identity at Lore revision {revision}")
+        if not ids:
+            names = sorted(tip_to_branches.get(revision, ()))
+            if names:
+                branch_desc = ", ".join(repr(name) for name in names)
+                expected_hash = (manifest_tips or {}).get(names[0])
+                if expected_hash and expected_hash != revision:
+                    raise ValueError(
+                        f"{target_label} branch {branch_desc} has advanced past the migrated revision "
+                        f"{expected_hash[:12]} (current tip {revision[:12]} is a native Lore revision "
+                        "without git-commit metadata). Verify against the original migrated state before "
+                        "continuing development on the destination, or confirm whether post-migration "
+                        "Lore commits are expected."
+                    )
+                raise ValueError(
+                    f"{target_label} branch {branch_desc} points to native Lore revision {revision[:12]} "
+                    "without git-commit metadata. Confirm whether post-migration Lore commits were pushed "
+                    "to the destination."
+                )
+            raise ValueError(
+                f"{target_label} revision {revision} has no git-commit metadata "
+                "(likely a native Lore revision added after migration)"
+            )
+        if len(ids) > 1:
+            raise ValueError(f"Unexpected or duplicate Git identity at Lore revision {revision}")
+        if ids[0] not in expected_commits:
+            names = sorted(tip_to_branches.get(revision, ()))
+            if names:
+                branch_desc = ", ".join(repr(name) for name in names)
+                raise ValueError(
+                    f"{target_label} branch {branch_desc} diverged to unexpected Git commit {ids[0]} "
+                    f"at Lore revision {revision[:12]}"
+                )
+            raise ValueError(f"Unexpected or duplicate Git identity at Lore revision {revision}")
+        if ids[0] in hashes:
             raise ValueError(f"Unexpected or duplicate Git identity at Lore revision {revision}")
         hashes[ids[0]] = revision
         by_hash[revision] = entry, compact_metadata(records)
@@ -484,13 +538,16 @@ def verify_local_store(source, lore_dir, cli, plan, excluded, exclude, on_progre
 
 def verify_remote(source, selection, output, cli, remote_url, all_branches, excluded, exclude,
                   remote_auth=None, on_progress=None, remote_retries=DEFAULT_REMOTE_RETRIES,
-                  remote_retry_delay=DEFAULT_REMOTE_RETRY_DELAY, archive_excluded=False):
+                  remote_retry_delay=DEFAULT_REMOTE_RETRY_DELAY, archive_excluded=False, include_remote=None):
     _, _, normalized_remote = parse_remote_url(remote_url)
+    included_remote_refs = frozenset()
     if all_branches:
-        plan = branch_plan(source, selection)
+        plan = branch_plan(source, selection, include_remote=include_remote)
+        included_remote_refs = plan.included_remote_refs
     else:
         tip = resolve_tip(source, selection)
         plan = linear_plan(tip, linear_history(source, tip))
+    excluded = excluded_refs(source, exclude, included_remote_refs)
     record_detached_heads(source, set(plan.parents), excluded, exclude)
     expected_tips = expected_branch_tips(plan)
     report = {
@@ -501,6 +558,7 @@ def verify_remote(source, selection, output, cli, remote_url, all_branches, excl
     if manifest_path.is_symlink() or manifest_path.is_junction():
         raise PreflightError(f"Refusing linked migration state: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_tips = _manifest_branch_tips(manifest)
 
     def report_retry(attempt, max_attempts, reason):
         if on_progress is not None:
@@ -528,11 +586,13 @@ def verify_remote(source, selection, output, cli, remote_url, all_branches, excl
         if branch_info.keys() != expected_tips.keys():
             report["errors"].append("Remote Lore branch names differ from the planned Git branches and internal lines")
             return report
+        observed_tips = {name: entry["latest"] for name, entry in branch_info.items()}
         try:
             hashes, by_hash = discover_revisions(
-                cli, clone_dir, plan.parents, (entry["latest"] for entry in branch_info.values()),
+                cli, clone_dir, plan.parents, observed_tips.values(),
                 offline=False, remote=True, auth=active_auth,
                 remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=report_retry,
+                branch_tips=observed_tips, manifest_tips=manifest_tips, target_label="Remote Lore",
             )
         except (ValueError, RuntimeError) as error:
             report["errors"].append(str(error))
@@ -564,14 +624,17 @@ def verify_remote(source, selection, output, cli, remote_url, all_branches, excl
     return report
 
 
-def verify_graph(source, selection, output, cli, excluded, exclude, on_progress=None, archive_excluded=False):
-    plan = branch_plan(source, selection)
+def verify_graph(source, selection, output, cli, excluded, exclude, on_progress=None,
+                 archive_excluded=False, include_remote=None):
+    plan = branch_plan(source, selection, include_remote=include_remote)
+    excluded = excluded_refs(source, exclude, plan.included_remote_refs)
     record_detached_heads(source, plan.parents, excluded, exclude)
     report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
     manifest_path = output / "mapping.json"
     if manifest_path.is_symlink() or manifest_path.is_junction():
         raise PreflightError(f"Refusing linked migration state: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_tips = _manifest_branch_tips(manifest)
     with TemporaryDirectory(prefix="git2lore-verify-graph-") as temporary:
         repository = Path(temporary)
         try:
@@ -589,10 +652,12 @@ def verify_graph(source, selection, output, cli, excluded, exclude, on_progress=
             if branch_info.keys() != expected_tips.keys():
                 report["errors"].append("Lore branch names differ from the planned Git branches and internal lines")
                 return report
+            observed_tips = {name: entry["latest"] for name, entry in branch_info.items()}
             try:
                 hashes, by_hash = discover_revisions(
-                    cli, repository, plan.parents, (entry["latest"] for entry in branch_info.values()),
+                    cli, repository, plan.parents, observed_tips.values(),
                     fast_local=True, service_env=service_env,
+                    branch_tips=observed_tips, manifest_tips=manifest_tips, target_label="Lore",
                 )
             except ValueError as error:
                 report["errors"].append(str(error))
@@ -618,22 +683,29 @@ def verify_graph(source, selection, output, cli, excluded, exclude, on_progress=
 def verify(source, selection, output, cli, all_branches=False, exclude=frozenset(),
            remote_url=None, remote_auth=None, on_progress=None,
            remote_retries=DEFAULT_REMOTE_RETRIES, remote_retry_delay=DEFAULT_REMOTE_RETRY_DELAY,
-           archive_excluded=False):
+           archive_excluded=False, include_remote=None):
+    from .graph import remote_tracking_branches
+
+    if include_remote is not None and not all_branches:
+        raise PreflightError("Pass --all-branches with --include-remote")
     require_cli_version(cli)
     tip = resolve_tip(source, selection)
-    excluded = excluded_refs(source, exclude)
+    included_remote_refs = frozenset()
+    if include_remote is not None:
+        _, included_remote_refs = remote_tracking_branches(source, include_remote)
+    excluded = excluded_refs(source, exclude, included_remote_refs)
     require_selected_branches(source, all_branches)
     if remote_url is not None:
         return verify_remote(
             source, selection, output, cli, remote_url, all_branches, excluded, exclude,
             remote_auth=remote_auth, on_progress=on_progress,
             remote_retries=remote_retries, remote_retry_delay=remote_retry_delay,
-            archive_excluded=archive_excluded,
+            archive_excluded=archive_excluded, include_remote=include_remote,
         )
     if all_branches:
         return verify_graph(
             source, selection, output, cli, excluded, exclude,
-            on_progress=on_progress, archive_excluded=archive_excluded,
+            on_progress=on_progress, archive_excluded=archive_excluded, include_remote=include_remote,
         )
     commits = linear_history(source, tip)
     record_detached_heads(source, set(commits), excluded, exclude)
@@ -641,6 +713,7 @@ def verify(source, selection, output, cli, all_branches=False, exclude=frozenset
     if manifest_path.is_symlink() or manifest_path.is_junction():
         raise PreflightError(f"Refusing linked migration state: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    manifest_tips = _manifest_branch_tips(manifest)
     report = {"status": "fail", "tip": tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
 
     with TemporaryDirectory(prefix="git2lore-verify-") as temporary:
@@ -670,7 +743,15 @@ def verify(source, selection, output, cli, all_branches=False, exclude=frozenset
             entries = event_data(history, "revisionHistoryEntry")[::-1]
             hashes = [entry["revision"] for entry in entries]
             if not hashes or branch["latest"] != hashes[-1] or len(hashes) != len(commits) or len(set(hashes)) != len(hashes):
-                report["errors"].append("Lore branch tip or history length differs from the selected Git history")
+                expected_main = manifest_tips.get("main")
+                if len(hashes) > len(commits) and expected_main and hashes[len(commits) - 1] == expected_main:
+                    report["errors"].append(
+                        f"Lore branch 'main' has advanced {len(hashes) - len(commits)} revision(s) past the "
+                        f"migrated revision {expected_main[:12]} (current tip {branch['latest'][:12]}). "
+                        "Verify against the original migrated state before continuing development on the destination."
+                    )
+                else:
+                    report["errors"].append("Lore branch tip or history length differs from the selected Git history")
                 return report
 
             expected = {

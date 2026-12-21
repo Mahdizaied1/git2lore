@@ -60,3 +60,45 @@ class GitDigestTest(unittest.TestCase):
                 prefetched = migrator.prefetch_small_blobs(source, [*oids, oids[0]], checked)
             self.assertEqual(commands.call_count, 2)
             self.assertEqual(prefetched, {oids[0]: small_a, oids[1]: small_b})
+
+    def test_discover_revisions_reports_advanced_branch_and_unexpected_git_commit(self):
+        rev_migrated = "a" * 64
+        rev_native = "b" * 64
+        rev_div = "c" * 64
+        git_known = "1" * 40
+        git_other = "2" * 40
+
+        def fake_cli(cli, repo, *cmd, **kwargs):
+            target = cmd[-1]
+            if target == rev_native:
+                return [
+                    {"tagName": "revisionInfo", "data": {"revision": rev_native, "parent": [rev_migrated, "0" * 64]}},
+                ]
+            if target == rev_div:
+                return [
+                    {"tagName": "revisionInfo", "data": {"revision": rev_div, "parent": ["0" * 64, "0" * 64]}},
+                    {"tagName": "metadata", "data": {"key": "git-commit", "value": {"tagName": "string", "data": git_other}}},
+                ]
+            raise AssertionError(target)
+
+        with patch.object(verifier, "cli_events", side_effect=fake_cli):
+            with self.assertRaisesRegex(
+                ValueError,
+                r"Remote Lore branch 'main' has advanced past the migrated revision aaaaaaaaaaaa",
+            ):
+                verifier.discover_revisions(
+                    Path("lore"), Path("repo"), {git_known}, [rev_native],
+                    branch_tips={"main": rev_native},
+                    manifest_tips={"main": rev_migrated},
+                    target_label="Remote Lore",
+                )
+            with self.assertRaisesRegex(
+                ValueError,
+                r"Remote Lore branch 'main' diverged to unexpected Git commit 222222222222",
+            ):
+                verifier.discover_revisions(
+                    Path("lore"), Path("repo"), {git_known}, [rev_div],
+                    branch_tips={"main": rev_div},
+                    manifest_tips={"main": rev_migrated},
+                    target_label="Remote Lore",
+                )

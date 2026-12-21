@@ -8,6 +8,7 @@ import time
 from pathlib import Path
 
 from . import __version__
+from .fetch_lore import fetch_lore
 from .migrate import migrate
 from .preflight import PreflightError, preflight
 from .process import DEFAULT_TIMEOUT, with_command_timeout
@@ -118,17 +119,22 @@ def main():
         description=__doc__,
         epilog=(
             "Examples:\n"
-            "  git2lore preflight --source ./repo --tip main\n"
-            "  git2lore migrate   --source ./repo --tip main --output ./out --archive-excluded --exclude-tags\n"
-            "  git2lore verify    --source ./repo --tip main --output ./out --lore /path/to/lore --exclude-tags\n"
-            "  git2lore migrate   --source ./repo --tip main --output ./out --all-branches --resume --lore /path/to/lore\n"
-            "  git2lore migrate   --source ./repo --tip main --output ./out --lore /path/to/lore \\\n"
-            "                     --remote-url grpcs://host:port/repo --ca-cert ./ca.pem --access-token-file ./tok\n"
+            "  git2lore fetch-lore --output ./lore\n"
+            "  git2lore preflight  --source ./repo --tip main --all-branches\n"
+            "  git2lore migrate    --source ./repo --tip main --output ./out --all-branches --archive-excluded --exclude-tags\n"
+            "  git2lore verify     --source ./repo --tip main --output ./out --lore ./lore --all-branches --archive-excluded --exclude-tags\n"
+            "  git2lore migrate    --source ./repo --tip main --output ./out --all-branches --include-remote origin --exclude-tags\n"
+            "  git2lore migrate    --source ./repo --tip main --output ./out --all-branches --resume --lore ./lore\n"
+            "  git2lore migrate    --source ./repo --tip main --output ./out --lore ./lore \\\n"
+            "                      --remote-url grpcs://host:port/repo --ca-cert ./ca.pem --access-token-file ./tok\n"
         ),
         formatter_class=argparse.RawDescriptionHelpFormatter,
     )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
+    fetcher = commands.add_parser("fetch-lore", help="Download the pinned standalone Lore CLI or server binary")
+    fetcher.add_argument("--output", type=Path, required=True, help="New destination path for the downloaded binary")
+    fetcher.add_argument("--server", action="store_true", help="Download the pinned loreserver binary instead of the CLI")
     check = commands.add_parser("preflight", help="Inspect the selected Git graph and tree entries")
     writer = commands.add_parser("migrate", help="Write a selected Git history to a new Lore repository")
     reader = commands.add_parser("verify", help="Compare a migrated repository with its Git source")
@@ -138,6 +144,10 @@ def main():
         tool.add_argument("--command-timeout", type=positive_seconds, default=DEFAULT_TIMEOUT, metavar="SECONDS",
                           help="Maximum time per Git or Lore CLI invocation (default: %(default)s)")
         tool.add_argument("--all-branches", action="store_true", help="Include all local Git branch tips and their ancestors")
+        tool.add_argument(
+            "--include-remote", metavar="REMOTE",
+            help="With --all-branches, also migrate non-divergent remote-tracking branches under refs/remotes/REMOTE/ read-only",
+        )
         tool.add_argument("--exclude-tags", action="store_true",
                           help="Migrate without Git tags, which Lore cannot represent, and record them as excluded")
         tool.add_argument("--exclude-notes", action="store_true",
@@ -158,7 +168,7 @@ def main():
     reader.add_argument("--lore", type=Path, required=True, help="Path to the pinned standalone Lore CLI")
     reader.add_argument(
         "--archive-excluded", action="store_true",
-        help="Require and verify the non-native Git archival sidecar (excluded-archive/)",
+        help="Require excluded-archive/ to exist and verify it (recorded archives are always verified when present in mapping.json)",
     )
     _add_remote_options(reader)
     for tool in (writer, reader):
@@ -167,14 +177,19 @@ def main():
         verbosity.add_argument("--quiet", action="store_true", help="Suppress stderr progress updates")
 
     args = parser.parse_args()
-    exclude = frozenset(
-        kind for kind in ("tags", "notes", "signatures", "other-refs")
-        if getattr(args, f"exclude_{kind.replace('-', '_')}")
-    )
+    exclude = frozenset()
+    if args.command != "fetch-lore":
+        exclude = frozenset(
+            kind for kind in ("tags", "notes", "signatures", "other-refs")
+            if getattr(args, f"exclude_{kind.replace('-', '_')}")
+        )
 
     remote_auth = None
     on_progress = None
     try:
+        if args.command == "fetch-lore":
+            print(fetch_lore(args.output, server=args.server))
+            return 0
         if args.command in ("migrate", "verify"):
             remote_auth = resolve_remote_auth(
                 args.remote_url,
@@ -194,7 +209,7 @@ def main():
                     resume=args.resume, cli=args.lore, exclude=exclude,
                     remote_url=args.remote_url, remote_auth=remote_auth, on_progress=on_progress,
                     remote_retries=args.remote_retries, remote_retry_delay=args.remote_retry_delay,
-                    archive_excluded=args.archive_excluded,
+                    archive_excluded=args.archive_excluded, include_remote=args.include_remote,
                 )
             elif args.command == "verify":
                 plan = verify(
@@ -202,10 +217,13 @@ def main():
                     all_branches=args.all_branches, exclude=exclude,
                     remote_url=args.remote_url, remote_auth=remote_auth, on_progress=on_progress,
                     remote_retries=args.remote_retries, remote_retry_delay=args.remote_retry_delay,
-                    archive_excluded=args.archive_excluded,
+                    archive_excluded=args.archive_excluded, include_remote=args.include_remote,
                 )
             else:
-                plan = preflight(args.source, args.tip, all_branches=args.all_branches, exclude=exclude)
+                plan = preflight(
+                    args.source, args.tip, all_branches=args.all_branches,
+                    exclude=exclude, include_remote=args.include_remote,
+                )
     except (PreflightError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(f"git2lore: {redact_secrets(str(error), remote_auth)}", file=sys.stderr)
         return 1
