@@ -4,12 +4,14 @@ import argparse
 import json
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from . import __version__
 from .migrate import migrate
 from .preflight import PreflightError, preflight
 from .process import DEFAULT_TIMEOUT, with_command_timeout
+from .remote import redact_secrets, resolve_remote_auth
 from .verify import verify
 
 
@@ -23,12 +25,78 @@ def positive_seconds(value):
     return seconds
 
 
+class _ProgressReporter:
+    """Emit throttled single-line progress updates to stderr (stdout stays pure JSON)."""
+
+    def __init__(self, stream):
+        self._stream = stream
+        self._last = {}
+
+    def __call__(self, stage, done, total, detail=None):
+        now = time.monotonic()
+        if detail is not None:
+            print(f"[git2lore] {stage}: {detail}", file=self._stream, flush=True)
+            return
+        last_stage_time = self._last.get(stage, 0.0)
+        if done == total or done == 0 or done % 10 == 0 or (now - last_stage_time) >= 1.0:
+            self._last[stage] = now
+            if total > 0:
+                pct = int((done * 100) / total)
+                print(f"[git2lore] {stage}: {done}/{total} ({pct}%)", file=self._stream, flush=True)
+            else:
+                print(f"[git2lore] {stage}: {done}", file=self._stream, flush=True)
+
+
+def _add_remote_options(parser):
+    parser.add_argument(
+        "--remote-url",
+        help="Lore server repository URL (lore://, lores://, grpc://, or grpcs://) to publish to or verify",
+    )
+    parser.add_argument(
+        "--ca-cert",
+        type=Path,
+        help="Path to a PEM CA certificate bundle for verifying TLS server certificates (sets SSL_CERT_FILE)",
+    )
+    parser.add_argument(
+        "--identity",
+        help="Lore identity name passed to online CLI and SDK calls (not a secret)",
+    )
+    parser.add_argument(
+        "--auth-mode",
+        choices=("auto", "grpc", "oidc"),
+        help="Lore authentication mode (defaults to LORE_AUTH_MODE or 'auto')",
+    )
+    parser.add_argument(
+        "--access-token-file",
+        type=Path,
+        help="Read an access token from a file instead of LORE_ACCESS_TOKEN (tokens are never passed on argv)",
+    )
+    parser.add_argument(
+        "--identity-token-file",
+        type=Path,
+        help="Read an identity token from a file instead of LORE_IDENTITY_TOKEN (tokens are never passed on argv)",
+    )
+
+
 def main():
-    parser = argparse.ArgumentParser(prog="git2lore", description=__doc__)
+    parser = argparse.ArgumentParser(
+        prog="git2lore",
+        description=__doc__,
+        epilog=(
+            "Examples:\n"
+            "  git2lore preflight --source ./repo --tip main\n"
+            "  git2lore migrate   --source ./repo --tip main --output ./out\n"
+            "  git2lore verify    --source ./repo --tip main --output ./out --lore /path/to/lore\n"
+            "  git2lore migrate   --source ./repo --tip main --output ./out --all-branches --resume --lore /path/to/lore\n"
+            "  git2lore migrate   --source ./repo --tip main --output ./out --lore /path/to/lore \\\n"
+            "                     --remote-url grpcs://host:port/repo --ca-cert ./ca.pem --access-token-file ./tok\n"
+        ),
+        formatter_class=argparse.RawDescriptionHelpFormatter,
+    )
     parser.add_argument("--version", action="version", version=f"%(prog)s {__version__}")
     commands = parser.add_subparsers(dest="command", required=True)
     check = commands.add_parser("preflight", help="Inspect the selected Git graph and tree entries")
-    writer = commands.add_parser("migrate", help="Write a selected Git history to a new offline Lore repository")
+    writer = commands.add_parser("migrate", help="Write a selected Git history to a new Lore repository")
     reader = commands.add_parser("verify", help="Compare a migrated repository with its Git source")
     for tool in (check, writer, reader):
         tool.add_argument("--source", type=Path, required=True, help="Root of a Git repository")
@@ -47,28 +115,53 @@ def main():
     writer.add_argument("--output", type=Path, required=True, help="New migration output directory")
     writer.add_argument("--resume", action="store_true", help="Verify and resume an existing migration")
     writer.add_argument("--lore", type=Path, help="Path to the standalone Lore CLI when resuming or using --remote-url")
-    writer.add_argument("--remote-url", help="Lore server repository URL (e.g. grpc://host:port/repo) to publish to")
+    _add_remote_options(writer)
     reader.add_argument("--output", type=Path, required=True, help="Directory produced by migrate")
     reader.add_argument("--lore", type=Path, required=True, help="Path to the pinned standalone Lore CLI")
-    reader.add_argument("--remote-url", help="Lore server repository URL to clone and independently verify")
+    _add_remote_options(reader)
+    for tool in (writer, reader):
+        verbosity = tool.add_mutually_exclusive_group()
+        verbosity.add_argument("--progress", action="store_true", help="Emit progress updates to stderr")
+        verbosity.add_argument("--quiet", action="store_true", help="Suppress stderr progress updates")
+
     args = parser.parse_args()
     exclude = frozenset(
         kind for kind in ("tags", "notes", "signatures", "other-refs")
         if getattr(args, f"exclude_{kind.replace('-', '_')}")
     )
 
+    remote_auth = None
+    on_progress = None
     try:
+        if args.command in ("migrate", "verify"):
+            remote_auth = resolve_remote_auth(
+                args.remote_url,
+                ca_cert=args.ca_cert,
+                identity=args.identity,
+                auth_mode=args.auth_mode,
+                access_token_file=args.access_token_file,
+                identity_token_file=args.identity_token_file,
+            )
+            if args.progress or (not args.quiet and sys.stderr.isatty()):
+                on_progress = _ProgressReporter(sys.stderr)
+
         with with_command_timeout(args.command_timeout):
             if args.command == "migrate":
-                plan = migrate(args.source, args.tip, args.output, all_branches=args.all_branches,
-                               resume=args.resume, cli=args.lore, exclude=exclude, remote_url=args.remote_url)
+                plan = migrate(
+                    args.source, args.tip, args.output, all_branches=args.all_branches,
+                    resume=args.resume, cli=args.lore, exclude=exclude,
+                    remote_url=args.remote_url, remote_auth=remote_auth, on_progress=on_progress,
+                )
             elif args.command == "verify":
-                plan = verify(args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
-                              all_branches=args.all_branches, exclude=exclude, remote_url=args.remote_url)
+                plan = verify(
+                    args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
+                    all_branches=args.all_branches, exclude=exclude,
+                    remote_url=args.remote_url, remote_auth=remote_auth, on_progress=on_progress,
+                )
             else:
                 plan = preflight(args.source, args.tip, all_branches=args.all_branches, exclude=exclude)
     except (PreflightError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
-        print(f"git2lore: {error}", file=sys.stderr)
+        print(f"git2lore: {redact_secrets(str(error), remote_auth)}", file=sys.stderr)
         return 1
 
     print(json.dumps(plan, indent=2))

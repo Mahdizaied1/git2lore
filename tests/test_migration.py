@@ -35,10 +35,10 @@ class MigrationTest(unittest.TestCase):
         self.output = self.workspace / "out"
         create_git_fixture(self.source)
 
-    def command(self, command, *arguments, source=None):
+    def command(self, command, *arguments, source=None, output=None):
         return subprocess.run(
             [sys.executable, "-B", "-m", "git2lore", command, "--source", str(source or self.source),
-             "--tip", "refs/heads/main", "--output", str(self.output), *arguments],
+             "--tip", "refs/heads/main", "--output", str(output or self.output), *arguments],
             cwd=ROOT, capture_output=True, encoding="utf-8", timeout=180,
         )
 
@@ -766,3 +766,73 @@ except PreflightError as error:
         self.assertEqual(result.returncode, 1)
         self.assertIn(f"Octopus merge {merge}", result.stderr)
         self.assertFalse(self.output.exists())
+
+    def test_progress_and_quiet_flags_keep_stdout_json(self):
+        migrated = self.command("migrate", "--progress")
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        self.assertEqual(len(json.loads(migrated.stdout)["revisions"]), 3)
+        self.assertIn("[git2lore] preflight:", migrated.stderr)
+        self.assertIn("[git2lore] migrate: 3/3 (100%)", migrated.stderr)
+
+        verified = self.command("verify", "--lore", LORE_CLI, "--progress")
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        self.assertEqual(json.loads(verified.stdout)["status"], "pass")
+        self.assertIn("[git2lore] verify: 3/3 (100%)", verified.stderr)
+
+        quiet_out = self.workspace / "quiet_out"
+        quiet_mig = self.command("migrate", "--quiet", output=quiet_out)
+        self.assertEqual(quiet_mig.returncode, 0, quiet_mig.stderr)
+        self.assertEqual(quiet_mig.stderr, "")
+        self.assertEqual(len(json.loads(quiet_mig.stdout)["revisions"]), 3)
+
+    def test_tricky_branch_names_and_message_variants(self):
+        base = commit_ids(self.source)[-1]
+        hex_branch = "0123456789abcdef" * 2 + "fedcba9876543210" * 2
+        for idx, msg in enumerate(("", "unicode café\n", "two\n\nlines\n")):
+            (self.source / f"m{idx}.txt").write_text(f"msg {idx}\n", encoding="utf-8")
+            git(self.source, "add", f"m{idx}.txt")
+            identity = {
+                "GIT_AUTHOR_NAME": "Edge Tester", "GIT_AUTHOR_EMAIL": "edge@example.invalid",
+                "GIT_COMMITTER_NAME": "Edge Tester", "GIT_COMMITTER_EMAIL": "edge@example.invalid",
+                "GIT_AUTHOR_DATE": f"2024-07-0{idx + 1}T12:00:00Z", "GIT_COMMITTER_DATE": f"2024-07-0{idx + 1}T12:00:00Z",
+            }
+            git(self.source, "commit", "--quiet", "--allow-empty-message", "-m", msg, identity=identity)
+        tip = commit_ids(self.source)[-1]
+        for branch_name in ("feature/sub", "v1.0.0", "feat@1", hex_branch):
+            git(self.source, "branch", branch_name, base if branch_name == "v1.0.0" else tip)
+        before = directory_fingerprint(self.source)
+
+        migrated = self.command("migrate", "--all-branches")
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        verified = self.command("verify", "--all-branches", "--lore", LORE_CLI)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        report = json.loads(verified.stdout)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(len(report["revisions"]), 6)
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+    def test_linked_worktree_root_ref_change_fails_verify_and_resume(self):
+        linked = self.workspace / "wt-side"
+        base = commit_ids(self.source)[-1]
+        git(self.source, "worktree", "add", "--quiet", "-b", "wt-branch", str(linked), base)
+        git(linked, "reset", "--quiet", "--hard", "HEAD")
+
+        refused = self.command("migrate", "--all-branches")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("worktree/", refused.stderr)
+        self.assertFalse(self.output.exists())
+
+        migrated = self.command("migrate", "--all-branches", "--exclude-other-refs")
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        verified = self.command("verify", "--all-branches", "--exclude-other-refs", "--lore", LORE_CLI)
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+
+        # Mutate the linked worktree's ORIG_HEAD and confirm verify and resume detect it.
+        wt_orig = Path(git(linked, "rev-parse", "--path-format=absolute", "--git-path", "ORIG_HEAD").decode("utf-8").strip())
+        wt_orig.write_text(commit_ids(self.source)[0] + "\n", encoding="ascii")
+        bad_verify = self.command("verify", "--all-branches", "--exclude-other-refs", "--lore", LORE_CLI)
+        self.assertEqual(bad_verify.returncode, 1)
+        self.assertIn("Mapping differs", json.loads(bad_verify.stdout)["errors"][0])
+        bad_resume = self.command("migrate", "--all-branches", "--exclude-other-refs", "--resume", "--lore", LORE_CLI)
+        self.assertEqual(bad_resume.returncode, 1)
+        self.assertIn("differs from plan.json", bad_resume.stderr)

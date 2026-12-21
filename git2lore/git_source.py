@@ -10,6 +10,8 @@ from .lfs import LfsPointer, POINTER_LIMIT, parse_pointer, verify_local_object
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
 
 MAX_GIT_METADATA_BYTES = 512 * 1024
+COMMIT_BATCH_SIZE = 256
+BLOB_CHECK_BATCH_SIZE = 256
 INVALID_PATH_CHARS = frozenset('<>:"\\|?*')
 RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "123456789¹²³"
@@ -23,6 +25,7 @@ class CheckedBlobs:
     sizes: dict[str, int]
     pointers: dict[str, LfsPointer]
     signed: list[str] = field(default_factory=list)
+    metadata: dict[str, dict] = field(default_factory=dict)
 
 
 def read_snapshot(source, commit):
@@ -33,9 +36,8 @@ def read_metadata(source, commit, exclude=frozenset()):
     return parse_commit(source, commit, exclude)[0]
 
 
-def parse_commit(source, commit, exclude=frozenset()):
-    """Return a commit's Lore metadata and whether an explicitly excluded signature was dropped."""
-    raw = read_git(source, "cat-file", "commit", commit)
+def parse_commit_bytes(commit, raw, exclude=frozenset()):
+    """Parse raw Git commit bytes into Lore metadata and whether a signature was dropped."""
     if len(raw) > MAX_GIT_METADATA_BYTES or b"\0" in raw:
         raise PreflightError(f"Commit {commit} has oversized metadata or contains a NUL byte")
     try:
@@ -84,6 +86,38 @@ def parse_commit(source, commit, exclude=frozenset()):
     }, not SIGNATURE_HEADERS.isdisjoint(fields)
 
 
+def parse_commit(source, commit, exclude=frozenset()):
+    """Return a commit's Lore metadata and whether an explicitly excluded signature was dropped."""
+    raw = read_git(source, "cat-file", "commit", commit)
+    return parse_commit_bytes(commit, raw, exclude)
+
+
+def read_commits_batch(source, commits, exclude=frozenset()):
+    """Batch-read and validate commit objects via git cat-file --batch."""
+    commit_list = list(commits)
+    parsed = {}
+    for start in range(0, len(commit_list), COMMIT_BATCH_SIZE):
+        batch = commit_list[start:start + COMMIT_BATCH_SIZE]
+        request = ("\n".join(batch) + "\n").encode("ascii")
+        response = io.BytesIO(read_git(source, "cat-file", "--batch", payload=request))
+        for commit in batch:
+            line = response.readline()
+            prefix = f"{commit} commit ".encode("ascii")
+            if not line.startswith(prefix) or not line.endswith(b"\n"):
+                raise PreflightError(f"Git commit {commit} is missing or unreadable")
+            try:
+                size = int(line[len(prefix):-1])
+            except ValueError as error:
+                raise PreflightError(f"Git commit {commit} has an invalid size header") from error
+            if size > MAX_GIT_METADATA_BYTES:
+                raise PreflightError(f"Commit {commit} has oversized metadata or contains a NUL byte")
+            raw = response.read(size)
+            if len(raw) != size or response.read(1) != b"\n":
+                raise PreflightError(f"Git returned an incomplete commit {commit}")
+            parsed[commit] = parse_commit_bytes(commit, raw, exclude)
+    return parsed
+
+
 def portable_paths(snapshot, commit):
     paths = {}
     for path in snapshot:
@@ -91,7 +125,7 @@ def portable_paths(snapshot, commit):
         key = unicodedata.normalize("NFC", path.as_posix()).casefold()
         if (len(name.encode("utf-8")) > 255 or name.endswith((".", " ")) or name.casefold() in {".git", ".lore"}
                 or name.split(".", 1)[0].rstrip().upper() in RESERVED_NAMES
-                or any(char in INVALID_PATH_CHARS or ord(char) < 32 for char in name)):
+                or any(char in INVALID_PATH_CHARS or ord(char) < 32 or ord(char) == 127 for char in name)):
             raise PreflightError(f"Commit {commit} contains an unsupported path {path.as_posix()!r}")
         if key in paths and paths[key] != path:
             raise PreflightError(f"Commit {commit} contains colliding paths {paths[key]} and {path}")
@@ -141,29 +175,39 @@ def validate_blob_batch(source, objects, lfs_storage):
     return CheckedBlobs(sizes, pointers)
 
 
-def validate_blobs(source, commit, current, checked, lfs_storage):
-    unchecked = {}
-    for path, blob in current.items():
-        if blob is not None and blob.oid not in checked.sizes:
-            unchecked[blob.oid] = path
+def _flush_blob_checks(source, unchecked, checked, lfs_storage):
     objects = list(unchecked)
-    for start in range(0, len(objects), 256):
-        batch = objects[start:start + 256]
+    for start in range(0, len(objects), BLOB_CHECK_BATCH_SIZE):
+        batch = objects[start:start + BLOB_CHECK_BATCH_SIZE]
         try:
             validated = validate_blob_batch(source, batch, lfs_storage)
         except PreflightError as error:
             for oid in batch:
                 if oid in str(error):
-                    raise PreflightError(f"Commit {commit}, path {unchecked[oid]}: {error}") from error
-            raise PreflightError(f"Could not validate blobs for commit {commit}: {error}") from error
+                    commit, path = unchecked[oid]
+                    raise PreflightError(f"Commit {commit}, path {path}: {error}") from error
+            first_commit, _ = unchecked[batch[0]]
+            raise PreflightError(f"Could not validate blobs for commit {first_commit}: {error}") from error
         checked.sizes.update(validated.sizes)
         checked.pointers.update(validated.pointers)
+    unchecked.clear()
+
+
+def validate_blobs(source, commit, current, checked, lfs_storage):
+    unchecked = {}
+    for path, blob in current.items():
+        if blob is not None and blob.oid not in checked.sizes:
+            unchecked[blob.oid] = (commit, path)
+    if unchecked:
+        _flush_blob_checks(source, unchecked, checked, lfs_storage)
 
 
 def inspect_commits(source, commits, lfs_storage, exclude=frozenset()):
     checked = CheckedBlobs({}, {})
+    parsed = read_commits_batch(source, commits.keys(), exclude)
     previous_paths = {}
     previous_commit = None
+    unchecked = {}
     for commit, parents in commits.items():
         parent = parents[0] if parents else None
         if parent != previous_commit:
@@ -171,11 +215,19 @@ def inspect_commits(source, commits, lfs_storage, exclude=frozenset()):
         current = read_snapshot(source, commit)
         paths = portable_paths(current, commit)
         validate_transition(commit, previous_paths, paths)
-        if parse_commit(source, commit, exclude)[1]:
+        metadata, is_signed = parsed[commit]
+        checked.metadata[commit] = metadata
+        if is_signed:
             checked.signed.append(commit)
-        validate_blobs(source, commit, current, checked, lfs_storage)
+        for path, blob in current.items():
+            if blob is not None and blob.oid not in checked.sizes and blob.oid not in unchecked:
+                unchecked[blob.oid] = (commit, path)
+                if len(unchecked) >= BLOB_CHECK_BATCH_SIZE:
+                    _flush_blob_checks(source, unchecked, checked, lfs_storage)
         previous_paths = paths
         previous_commit = commit
+    if unchecked:
+        _flush_blob_checks(source, unchecked, checked, lfs_storage)
     return checked
 
 

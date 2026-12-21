@@ -234,3 +234,51 @@ class PreflightTest(unittest.TestCase):
 
     def test_rejects_subdirectory_as_source(self):
         self.assert_rejected(self.run_preflight("HEAD", self.source / "assets"), "repository root")
+
+    def test_detects_linked_worktree_root_refs_in_both_directions(self):
+        linked = self.workspace / "linked-wt"
+        git(self.source, "worktree", "add", "--quiet", "-b", "wt-side", str(linked), self.commits[0])
+        # Dirty linked worktree ORIG_HEAD and MERGE_HEAD while keeping main worktree clean.
+        git(linked, "reset", "--quiet", "--hard", "HEAD")
+        wt_merge = Path(git(linked, "rev-parse", "--path-format=absolute", "--git-path", "MERGE_HEAD").decode("utf-8").strip())
+        wt_merge.write_text(f"{self.commits[1]}\n{self.commits[2]}\n", encoding="ascii")
+        wt_label = wt_merge.parent.name
+
+        before = directory_fingerprint(self.source)
+        self.assert_rejected(self.run_preflight("HEAD", None, "--all-branches"), f"worktree/{wt_label}/", "--exclude-other-refs")
+        recorded = self.run_preflight("HEAD", None, "--all-branches", "--exclude-other-refs")
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        excluded = json.loads(recorded.stdout)["excluded_refs"]
+        self.assertEqual(excluded[f"worktree/{wt_label}/ORIG_HEAD"], self.commits[0])
+        self.assertEqual(excluded[f"worktree/{wt_label}/MERGE_HEAD"], [self.commits[1], self.commits[2]])
+        # Never leak local filesystem paths in excluded_refs keys or values.
+        self.assertNotIn(str(linked), json.dumps(excluded))
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        # Now dirty main worktree ORIG_HEAD and inspect from the linked worktree.
+        git(self.source, "reset", "--quiet", "--hard", "HEAD")
+        from_linked = self.run_preflight("wt-side", linked, "--all-branches")
+        self.assert_rejected(from_linked, "found 3", "--exclude-other-refs")
+        recorded_linked = self.run_preflight("wt-side", linked, "--all-branches", "--exclude-other-refs")
+        self.assertEqual(recorded_linked.returncode, 0, recorded_linked.stderr)
+        self.assertEqual(json.loads(recorded_linked.stdout)["excluded_refs"]["worktree/main/ORIG_HEAD"], self.commits[-1])
+
+    def test_rejects_del_control_char_in_path(self):
+        blob = git(self.source, "rev-parse", "HEAD:stable.txt").strip()
+        entries = b"100644 blob " + blob + b"\tbad\x7fname.txt\0"
+        tree = git(self.source, "mktree", "-z", payload=entries).decode("ascii").strip()
+        commit = self.commit_tree("Add path with DEL", tree, self.commits[-1])
+        self.assert_rejected(self.run_preflight(commit), commit, "unsupported path")
+
+    def test_help_commands_document_remote_auth_and_progress(self):
+        for args, needles in (
+            (["--help"], ("preflight", "migrate", "verify", "grpcs://")),
+            (["preflight", "--help"], ("--exclude-other-refs", "--command-timeout")),
+            (["migrate", "--help"], ("--remote-url", "--ca-cert", "--access-token-file", "--progress", "--quiet")),
+            (["verify", "--help"], ("--remote-url", "--ca-cert", "--access-token-file", "--progress", "--quiet")),
+        ):
+            res = subprocess.run([sys.executable, "-B", "-m", "git2lore", *args],
+                                 cwd=REPOSITORY, capture_output=True, text=True, timeout=30)
+            self.assertEqual(res.returncode, 0, res.stderr)
+            for needle in needles:
+                self.assertIn(needle, res.stdout)

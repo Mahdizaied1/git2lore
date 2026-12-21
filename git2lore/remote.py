@@ -1,14 +1,36 @@
-"""Helpers for remote-bound Lore repositories and independent server verification."""
+"""Helpers for remote-bound Lore repositories, TLS/auth handling, and verification."""
 
+import os
 import time
 import tomllib
+from contextlib import contextmanager
+from dataclasses import dataclass
+from pathlib import Path
 from urllib.parse import urlsplit
 
 from .lore_cli import cli_events, event_data
 from .preflight import PreflightError
 
-REMOTE_SCHEMES = frozenset({"grpc", "grpcs", "quic", "quics"})
+REMOTE_SCHEMES = frozenset({"lore", "lores", "grpc", "grpcs"})
+SECURE_SCHEMES = frozenset({"lores", "grpcs"})
+LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
+AUTH_MODES = frozenset({"auto", "grpc", "oidc"})
 ZERO_HASH = "0" * 64
+
+
+@dataclass(frozen=True)
+class RemoteAuth:
+    """In-memory authentication and TLS configuration for remote Lore operations."""
+
+    access_token: str = ""
+    identity_token: str = ""
+    identity: str = ""
+    auth_mode: str = "auto"
+    ca_cert: Path | None = None
+
+    @property
+    def has_tokens(self) -> bool:
+        return bool(self.access_token or self.identity_token)
 
 
 def parse_remote_url(url: str) -> tuple[str, str, str]:
@@ -33,10 +55,145 @@ def parse_remote_url(url: str) -> tuple[str, str, str]:
     repo_name = parts.path.strip("/")
     if not repo_name or "/" in repo_name or repo_name in {".", ".."}:
         raise PreflightError(
-            f"Remote Lore URL must name a single repository path segment (e.g. grpc://host:port/repo): {url!r}"
+            f"Remote Lore URL must name a single repository path segment (e.g. grpcs://host:port/repo): {url!r}"
         )
     server_url = f"{scheme}://{parts.netloc}"
     return server_url, repo_name, f"{server_url}/{repo_name}"
+
+
+def _validate_token_value(value: str, label: str) -> str:
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in value):
+        raise PreflightError(f"Invalid {label}: contains control characters or newlines")
+    return value
+
+
+def read_token_file(path: Path, label: str) -> str:
+    """Read a single-line token from a file without including its contents in errors."""
+    candidate = Path(path)
+    if not candidate.is_file():
+        raise PreflightError(f"{label} file does not exist or is not a file: {candidate}")
+    try:
+        raw = candidate.read_text(encoding="utf-8")
+    except OSError as error:
+        raise PreflightError(f"Could not read {label} file {candidate}: {error}") from error
+    token = raw.rstrip("\r\n")
+    if not token:
+        raise PreflightError(f"{label} file is empty: {candidate}")
+    return _validate_token_value(token, label)
+
+
+def resolve_remote_auth(
+    remote_url: str | None,
+    *,
+    ca_cert=None,
+    identity=None,
+    auth_mode=None,
+    access_token_file=None,
+    identity_token_file=None,
+) -> RemoteAuth | None:
+    """Build validated TLS/auth settings from files and environment variables only."""
+    supplied = any(value is not None for value in (ca_cert, identity, auth_mode, access_token_file, identity_token_file))
+    if remote_url is None:
+        if supplied:
+            raise PreflightError("Remote TLS and authentication options require --remote-url")
+        return None
+
+    server_url, _, _ = parse_remote_url(remote_url)
+    parts = urlsplit(server_url)
+    scheme = parts.scheme.lower()
+    host = (parts.hostname or "").lower()
+
+    resolved_ca = None
+    if ca_cert is not None:
+        candidate = Path(ca_cert)
+        if not candidate.is_file():
+            raise PreflightError(f"CA certificate file does not exist or is not a file: {candidate}")
+        resolved_ca = candidate.resolve()
+
+    if access_token_file is not None:
+        access_token = read_token_file(Path(access_token_file), "access token")
+    else:
+        access_token = _validate_token_value(os.environ.get("LORE_ACCESS_TOKEN", ""), "LORE_ACCESS_TOKEN")
+
+    if identity_token_file is not None:
+        identity_token = read_token_file(Path(identity_token_file), "identity token")
+    else:
+        identity_token = _validate_token_value(os.environ.get("LORE_IDENTITY_TOKEN", ""), "LORE_IDENTITY_TOKEN")
+
+    raw_mode = auth_mode if auth_mode is not None else os.environ.get("LORE_AUTH_MODE", "auto")
+    resolved_mode = (raw_mode or "auto").strip().lower()
+    if resolved_mode not in AUTH_MODES:
+        supported = ", ".join(sorted(AUTH_MODES))
+        raise PreflightError(f"Unsupported auth mode {raw_mode!r}. Use one of: {supported}")
+
+    resolved_identity = identity if identity is not None else ""
+    if any(ord(ch) < 32 or ord(ch) == 127 for ch in resolved_identity):
+        raise PreflightError("Invalid --identity value: contains control characters")
+
+    if (access_token or identity_token) and scheme not in SECURE_SCHEMES and host not in LOOPBACK_HOSTS:
+        raise PreflightError(
+            f"Refusing to send authentication tokens over plaintext {scheme}:// to non-loopback host {host!r}. "
+            "Use grpcs:// or lores://"
+        )
+
+    return RemoteAuth(
+        access_token=access_token,
+        identity_token=identity_token,
+        identity=resolved_identity,
+        auth_mode=resolved_mode,
+        ca_cert=resolved_ca,
+    )
+
+
+def redact_secrets(text: str, auth: RemoteAuth | None) -> str:
+    """Replace any active token values in text before displaying or raising errors."""
+    if not text or auth is None:
+        return text
+    cleaned = text
+    for secret in (auth.access_token, auth.identity_token):
+        if secret:
+            cleaned = cleaned.replace(secret, "[REDACTED]")
+    return cleaned
+
+
+def cli_auth_env(auth: RemoteAuth | None) -> dict[str, str]:
+    """Return environment variable overrides for online Lore CLI invocations."""
+    if auth is None:
+        return {}
+    overrides = {}
+    if auth.access_token:
+        overrides["LORE_ACCESS_TOKEN"] = auth.access_token
+    if auth.identity_token:
+        overrides["LORE_IDENTITY_TOKEN"] = auth.identity_token
+    if auth.auth_mode and auth.auth_mode != "auto":
+        overrides["LORE_AUTH_MODE"] = auth.auth_mode
+    if auth.ca_cert is not None:
+        overrides["SSL_CERT_FILE"] = str(auth.ca_cert)
+    return overrides
+
+
+def cli_auth_args(auth: RemoteAuth | None) -> tuple[str, ...]:
+    """Return safe (non-secret) CLI flags for online Lore CLI invocations."""
+    if auth is not None and auth.identity:
+        return ("--identity", auth.identity)
+    return ()
+
+
+@contextmanager
+def sdk_tls_env(auth: RemoteAuth | None):
+    """Temporarily set SSL_CERT_FILE for native Lore SDK calls when --ca-cert is provided."""
+    if auth is None or auth.ca_cert is None:
+        yield
+        return
+    previous = os.environ.get("SSL_CERT_FILE")
+    os.environ["SSL_CERT_FILE"] = str(auth.ca_cert)
+    try:
+        yield
+    finally:
+        if previous is None:
+            os.environ.pop("SSL_CERT_FILE", None)
+        else:
+            os.environ["SSL_CERT_FILE"] = previous
 
 
 def expected_branch_tips(plan) -> dict[str, str]:
@@ -71,16 +228,16 @@ def configured_remote_url(lore_dir) -> str:
     return config.get("remote_url", "")
 
 
-def require_fresh_remote(cli, remote_url: str) -> None:
+def require_fresh_remote(cli, remote_url: str, auth: RemoteAuth | None = None) -> None:
     server_url, repo_name, normalized = parse_remote_url(remote_url)
-    events = cli_events(cli, None, "repository", "list", server_url, offline=False)
+    events = cli_events(cli, None, "repository", "list", server_url, offline=False, auth=auth)
     for entry in event_data(events, "repositoryListEntry"):
         if entry.get("name") == repo_name:
             raise PreflightError(f"Remote Lore repository already exists: {normalized}")
 
 
-def inspect_remote_branches(cli, repository) -> dict[str, dict]:
-    events = cli_events(cli, repository, "--remote", "branch", "list", offline=False)
+def inspect_remote_branches(cli, repository, auth: RemoteAuth | None = None) -> dict[str, dict]:
+    events = cli_events(cli, repository, "--remote", "branch", "list", offline=False, auth=auth)
     listed = event_data(events, "branchListEntry")
     if any(entry.get("archived") or entry.get("location") != "remote" for entry in listed):
         raise PreflightError("Remote Lore repository contains an archived or non-remote branch")
@@ -102,11 +259,13 @@ def validate_remote_for_push(remote_branches, expected_tips, hashes) -> set[str]
     return already_pushed
 
 
-def wait_for_remote_branches(cli, repository, expected_tips, hashes, timeout=15.0, interval=0.25) -> None:
+def wait_for_remote_branches(
+    cli, repository, expected_tips, hashes, timeout=15.0, interval=0.25, auth: RemoteAuth | None = None
+) -> None:
     """Confirm that loreserver's branch listing exposes every pushed branch and tip."""
     deadline = time.monotonic() + timeout
     while True:
-        branches = inspect_remote_branches(cli, repository)
+        branches = inspect_remote_branches(cli, repository, auth=auth)
         already = validate_remote_for_push(branches, expected_tips, hashes)
         if already == expected_tips.keys():
             return

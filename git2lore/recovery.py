@@ -116,11 +116,13 @@ def recover(source, destination, cli, plan, remote_url=None):
     with TemporaryDirectory(prefix="git2lore-resume-") as temporary:
         repository = Path(temporary)
         copy_lore_store(lore, repository)
-        repo_id, branches = inspect_lore_state(cli, repository)
-        hashes, entries = discover_revisions(cli, repository, plan.parents, (entry["latest"] for entry in branches.values()))
+        repo_id, branches = inspect_lore_state(cli, repository, fast_local=True)
+        hashes, entries = discover_revisions(
+            cli, repository, plan.parents, (entry["latest"] for entry in branches.values()), fast_local=True,
+        )
         check_branch_progress(plan, hashes, branches)
         report = {"errors": [], "revisions": []}
-        verify_committed_revisions(report, cli, repository, source, plan, hashes, entries, branches)
+        verify_committed_revisions(report, cli, repository, source, plan, hashes, entries, branches, fast_local=True)
         if report["errors"]:
             raise PreflightError(f"Persisted Lore revisions failed resume verification: {report['errors']}")
         return Progress(repo_id, hashes, branches)

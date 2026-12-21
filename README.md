@@ -28,16 +28,26 @@ git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lor
 
 To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume verifies the revisions already written before appending and preserves their Lore IDs. If the plan exists and the Lore directory is empty, it can initialize the store and continue. A changed plan or divergent store is refused. If the store was partially initialized and cannot be read, keep the directory for diagnosis and start again with a fresh `--output`.
 
-### Remote Lore server migration (loopback / self-hosted)
+### Remote Lore server migration (TLS, auth, and loopback)
 
-Pass `--remote-url <url>` (for example `grpc://127.0.0.1:50051/my-repo`) and `--lore <lore-cli>` to `migrate` to create a fresh remote-bound Lore repository, write and independently verify the complete graph locally before any push, and publish each branch without `--force`. Supported URL schemes are `grpc`, `grpcs`, `quic` and `quics`; embedded credentials and multi-segment paths are refused. Existing remote repositories and divergent remote branches are refused without overwriting.
+Pass `--remote-url <url>` (for example `grpcs://127.0.0.1:50051/my-repo`) and `--lore <lore-cli>` to `migrate` to create a fresh remote-bound Lore repository, write and independently verify the complete graph locally before any push, and publish each branch without `--force`. Supported URL schemes are `lore`, `lores`, `grpc` and `grpcs` (empirically supported by `lore 0.16.0+3224`); embedded credentials, query/fragment components and multi-segment paths are refused. Existing remote repositories and divergent remote branches are refused without overwriting.
 
-To verify against the server using a fresh independent clone (never reading the writer's local `lore/` directory), pass the same `--remote-url` to `verify`:
+Authentication and TLS settings are supplied without placing secret values on the command line or writing them into `plan.json` or `mapping.json`:
+
+- **TLS trust bundle:** `--ca-cert <pem-file>` (or `SSL_CERT_FILE`) configures trusted CA certificates for `grpcs://` and `lores://` connections.
+- **Tokens:** set `LORE_ACCESS_TOKEN` / `LORE_IDENTITY_TOKEN`, or pass `--access-token-file <path>` / `--identity-token-file <path>`. Sending tokens over plaintext `grpc://` or `lore://` to non-loopback hosts is refused. Active token values are redacted from error output.
+- **Identity and mode:** optional `--identity <name>` and `--auth-mode auto|grpc|oidc` (or `LORE_AUTH_MODE`).
+
+To verify against the server using a fresh independent clone (never reading the writer's local `lore/` directory), pass the same `--remote-url` (and TLS/auth options if needed) to `verify`:
 
 ```text
-git2lore migrate --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> --remote-url grpc://127.0.0.1:50051/my-repo
-git2lore verify  --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> --remote-url grpc://127.0.0.1:50051/my-repo
+git2lore migrate --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> \
+  --remote-url grpcs://127.0.0.1:50051/my-repo --ca-cert ./ca.pem --access-token-file ./token.txt --progress
+git2lore verify  --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> \
+  --remote-url grpcs://127.0.0.1:50051/my-repo --ca-cert ./ca.pem --access-token-file ./token.txt --progress
 ```
+
+Pass `--progress` to emit throttled stage updates to `stderr` while keeping `stdout` pure JSON (automatic on interactive TTYs), or `--quiet` to suppress them.
 
 To resume an interrupted local write or interrupted branch push, rerun `migrate` with the same options plus `--resume`. Only remote branches that are empty or already at the exact target revision are skipped or updated. To download the pinned `loreserver` binary (`0.16.0`) for disposable local testing, run `python scripts/fetch_lore.py --server --output <new-path>`.
 

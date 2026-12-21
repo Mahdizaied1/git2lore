@@ -37,12 +37,14 @@ from lore.types.args import (
     LoreStoragePutFileItem,
     LoreStoragePutItem,
 )
-from lore.types.enums import LoreEventTag, LoreNodeType
+from lore.types.enums import LoreAuthMode, LoreEventTag, LoreNodeType
 
 from .lore_cli import LORE_BUILD
-from .remote import expected_branch_tips, push_order
+from .remote import expected_branch_tips, push_order, redact_secrets, sdk_tls_env
 
 SDK_VERSION = "0.16.0"
+PUT_BATCH_OBJECTS = 256
+PUT_BATCH_BYTES = 16 * 1024 * 1024
 
 
 def require_sdk_version():
@@ -56,6 +58,21 @@ def one_event(operation, tag):
     if len(events) != 1:
         raise RuntimeError(f"Expected one {tag.name} event, got {len(events)}")
     return events[0]
+
+
+def sdk_auth_kwargs(auth):
+    if auth is None:
+        return {}
+    kwargs = {}
+    if auth.identity:
+        kwargs["identity"] = auth.identity
+    if auth.identity_token:
+        kwargs["identity_token"] = auth.identity_token
+    if auth.access_token:
+        kwargs["access_token"] = auth.access_token
+    if auth.auth_mode:
+        kwargs["auth_mode"] = LoreAuthMode[auth.auth_mode.upper()]
+    return kwargs
 
 
 @contextmanager
@@ -131,6 +148,45 @@ def store_blob(settings, store, repository_id, payload):
     return size, stored.address
 
 
+def store_blobs_batch(settings, store, repository_id, items):
+    """Upload multiple small in-memory blobs per storage_put call, preserving caller IDs."""
+    results = {}
+    batch = []
+    batch_bytes = 0
+
+    def flush():
+        if not batch:
+            return
+        put_items = [
+            LoreStoragePutItem(id=item_id, partition=repository_id, data=data)
+            for item_id, _, data in batch
+        ]
+        events = Lore.storage_put(
+            settings, LoreStoragePutArgs(handle=store, items=put_items)
+        ).filter_by_type([LoreEventTag.STORAGE_PUT_ITEM_COMPLETE]).collect()
+        if len(events) != len(batch):
+            raise RuntimeError(f"Expected {len(batch)} STORAGE_PUT_ITEM_COMPLETE events, got {len(events)}")
+        by_id = {event.id: event for event in events}
+        for item_id, oid, data in batch:
+            event = by_id.get(item_id)
+            if event is None:
+                raise RuntimeError(f"Lore storage_put omitted completion for item {item_id}")
+            if not event.stored_local:
+                raise RuntimeError(f"Lore did not persist a blob locally: {event.error.message}")
+            results[oid] = (len(data), event.address)
+        batch.clear()
+
+    for index, (oid, data) in enumerate(items, start=1):
+        size = len(data)
+        if batch and (len(batch) >= PUT_BATCH_OBJECTS or batch_bytes + size > PUT_BATCH_BYTES):
+            flush()
+            batch_bytes = 0
+        batch.append((index, oid, data))
+        batch_bytes += size
+    flush()
+    return results
+
+
 def file_mode(payload):
     return getattr(payload, "mode", 0o644)
 
@@ -176,17 +232,52 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
     if deletes:
         Lore.revision_tree_delete(settings, LoreRevisionTreeDeleteArgs(handle=tree, entries=deletes)).wait()
 
+    added_or_replaced = sorted((current.keys() - previous.keys()) | replaced)
+    modified = [
+        path for path in sorted(shared - replaced)
+        if previous[path] != current[path]
+    ]
+
+    # Pre-upload uncached small in-memory blobs in batches when blob caching is active.
+    pending_payloads = {}
+    if blob_cache is not None:
+        to_upload = []
+        seen_oids = set()
+        for path in (*added_or_replaced, *modified):
+            payload = current[path]
+            if payload is None:
+                continue
+            oid = getattr(payload, "oid", None)
+            if oid is None or oid in blob_cache or oid in seen_oids:
+                continue
+            seen_oids.add(oid)
+            raw = read_payload(payload)
+            if isinstance(raw, Path):
+                pending_payloads[oid] = raw
+            elif not raw:
+                blob_cache[oid] = (0, LoreAddress())
+            else:
+                to_upload.append((oid, raw))
+        if len(to_upload) > 1:
+            blob_cache.update(store_blobs_batch(settings, store, repository_id, to_upload))
+        elif len(to_upload) == 1:
+            oid, raw = to_upload[0]
+            blob_cache[oid] = store_blob(settings, store, repository_id, raw)
+
     def store_or_reuse(payload):
         oid = getattr(payload, "oid", None)
         if blob_cache is not None and oid is not None and oid in blob_cache:
             return blob_cache[oid]
-        size, address = store_blob(settings, store, repository_id, read_payload(payload))
+        raw = pending_payloads.pop(oid, None) if oid is not None else None
+        if raw is None:
+            raw = read_payload(payload)
+        size, address = store_blob(settings, store, repository_id, raw)
         if blob_cache is not None and oid is not None:
             blob_cache[oid] = (size, address)
         return size, address
 
     by_depth = {}
-    for path in sorted((current.keys() - previous.keys()) | replaced):
+    for path in added_or_replaced:
         by_depth.setdefault(len(path.parts), []).append(path)
     for depth in sorted(by_depth):
         parent_nodes = {}
@@ -211,17 +302,16 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
             Lore.revision_tree_add(settings, LoreRevisionTreeAddArgs(handle=tree, entries=entries[start:start + 256])).wait()
 
     edits = []
-    for path in sorted(shared - replaced):
+    for path in modified:
         payload = current[path]
-        if previous[path] == payload:
-            continue
         size, address = store_or_reuse(payload)
         edits.append(LoreRevisionTreeModifyEntry(
             node_id=resolve_node(settings, tree, path.as_posix()), mode=file_mode(payload), size=size,
             address=address,
         ))
     if edits:
-        Lore.revision_tree_modify(settings, LoreRevisionTreeModifyArgs(handle=tree, entries=edits)).wait()
+        for start in range(0, len(edits), 256):
+            Lore.revision_tree_modify(settings, LoreRevisionTreeModifyArgs(handle=tree, entries=edits[start:start + 256])).wait()
 
 
 def commit_tree(settings, tree, metadata, branch_id, second_parent=b""):
@@ -286,10 +376,12 @@ def flush_store(settings, store):
 
 
 def write_graph(repository, plan, snapshot, metadata, read_payload, progress=None, *,
-                resume=False, remote_url=None, server_url=None, prepare_commit=None,
-                verify_before_push=None, remote_publish_plan=None):
+                resume=False, remote_url=None, server_url=None, remote_auth=None,
+                prepare_commit=None, verify_before_push=None, remote_publish_plan=None,
+                on_progress=None):
     """Commit each Git snapshot against its exact first and optional second parent."""
     settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True, sync_data=True)
+    total = len(plan.parents)
     try:
         if progress is None:
             try:
@@ -299,8 +391,17 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                         or not repository.is_dir() or any(repository.iterdir())):
                     raise
             if remote_url is not None:
-                remote_settings = LoreGlobalArgs(repository_path=str(repository), offline=False, no_gc=True, sync_data=True)
-                created, main = create_repository(remote_settings, repository_url=remote_url)
+                remote_settings = LoreGlobalArgs(
+                    repository_path=str(repository), offline=False, no_gc=True, sync_data=True,
+                    **sdk_auth_kwargs(remote_auth),
+                )
+                with sdk_tls_env(remote_auth):
+                    try:
+                        created, main = create_repository(remote_settings, repository_url=remote_url)
+                    except Exception as error:
+                        if remote_auth is not None and remote_auth.has_tokens:
+                            raise RuntimeError(redact_secrets(str(error), remote_auth)) from None
+                        raise
             else:
                 created, main = create_repository(settings)
             branch_ids = {"main": main.id}
@@ -314,6 +415,7 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
             branch_tips = {name: source_ids.get(branch["latest"]) for name, branch in progress.branches.items()}
         last_commit, last_snapshot = None, {}
         uploaded_blobs = {}
+        done = len(hashes)
         with open_store(settings, created) as store:
             for commit, parents in plan.parents.items():
                 if commit in hashes:
@@ -340,6 +442,9 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                 branch_tips[name] = commit
                 last_commit, last_snapshot = commit, current
                 flush_store(settings, store)
+                done += 1
+                if on_progress is not None:
+                    on_progress("migrate", done, total)
             for name, tip in plan.branches.items():
                 if name not in branch_ids:
                     alias = create_branch(settings, store, created, name, bytes.fromhex(hashes[tip]))
@@ -353,20 +458,33 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
 
         if remote_url is not None:
             if verify_before_push is not None:
+                if on_progress is not None:
+                    on_progress("pre-push-verify", 0, total)
                 verify_before_push(hashes)
             already_pushed = remote_publish_plan(hashes) if remote_publish_plan is not None else set()
             expected_tips = expected_branch_tips(plan)
-            remote_settings = LoreGlobalArgs(repository_path=str(repository), offline=False, no_gc=True, sync_data=True)
-            with open_store(remote_settings, created, remote_url=server_url) as store:
-                for name in push_order(plan):
-                    if name in already_pushed:
-                        continue
-                    pushed = push_branch(remote_settings, store, created.id, branch_ids[name])
-                    expected_hash = hashes[expected_tips[name]]
-                    if pushed.remote_latest.hex() != expected_hash:
-                        raise RuntimeError(
-                            f"Remote Lore branch {name!r} ended at {pushed.remote_latest.hex()}, expected {expected_hash}"
-                        )
+            ordered_branches = push_order(plan)
+            remote_settings = LoreGlobalArgs(
+                repository_path=str(repository), offline=False, no_gc=True, sync_data=True,
+                **sdk_auth_kwargs(remote_auth),
+            )
+            with sdk_tls_env(remote_auth):
+                try:
+                    with open_store(remote_settings, created, remote_url=server_url) as store:
+                        for index, name in enumerate(ordered_branches, start=1):
+                            if name not in already_pushed:
+                                pushed = push_branch(remote_settings, store, created.id, branch_ids[name])
+                                expected_hash = hashes[expected_tips[name]]
+                                if pushed.remote_latest.hex() != expected_hash:
+                                    raise RuntimeError(
+                                        f"Remote Lore branch {name!r} ended at {pushed.remote_latest.hex()}, expected {expected_hash}"
+                                    )
+                            if on_progress is not None:
+                                on_progress("push", index, len(ordered_branches))
+                except Exception as error:
+                    if remote_auth is not None and remote_auth.has_tokens:
+                        raise RuntimeError(redact_secrets(str(error), remote_auth)) from None
+                    raise
         return hashes
     finally:
         Lore.shutdown()

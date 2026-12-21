@@ -15,23 +15,62 @@ MULTI_TARGET_REFS = ("FETCH_HEAD", "MERGE_HEAD")
 OBJECT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
 
 
+def _parse_pseudoref_bytes(raw_bytes, name, label):
+    targets = []
+    for index, entry in enumerate(raw_bytes.splitlines(), start=1):
+        # FETCH_HEAD also contains a merge flag and a source description.
+        oid = entry.split(b"\t", 1)[0] if name == "FETCH_HEAD" else entry
+        if not OBJECT_ID.fullmatch(oid):
+            raise PreflightError(f"Invalid Git {label} entry {index}. Expected an object ID")
+        targets.append(oid.decode("ascii"))
+    return targets
+
+
 def read_pseudoref_targets(source, name):
     """Read each entry in a Git-managed multi-target root file in order."""
     raw_path = read_git(source, "rev-parse", "--path-format=absolute", "--git-path", name)
     path = Path(os.fsdecode(raw_path.rstrip(b"\r\n")))
     try:
-        entries = path.read_bytes().splitlines()
+        raw_bytes = path.read_bytes()
     except FileNotFoundError:
         return []
+    return _parse_pseudoref_bytes(raw_bytes, name, name)
 
-    targets = []
-    for index, entry in enumerate(entries, start=1):
-        # FETCH_HEAD also contains a merge flag and a source description.
-        oid = entry.split(b"\t", 1)[0] if name == "FETCH_HEAD" else entry
-        if not OBJECT_ID.fullmatch(oid):
-            raise PreflightError(f"Invalid Git {name} entry {index}. Expected an object ID")
-        targets.append(oid.decode("ascii"))
-    return targets
+
+def _read_sibling_worktree_root_refs(source, found):
+    git_dir = Path(os.fsdecode(read_git(source, "rev-parse", "--path-format=absolute", "--git-dir").rstrip(b"\r\n"))).resolve()
+    common_dir = Path(os.fsdecode(read_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir").rstrip(b"\r\n"))).resolve()
+    siblings = []
+    if git_dir != common_dir:
+        siblings.append(("main", common_dir))
+    worktrees_dir = common_dir / "worktrees"
+    if worktrees_dir.is_dir():
+        for child in sorted(worktrees_dir.iterdir(), key=lambda entry: entry.name):
+            if child.is_dir() and child.resolve() != git_dir:
+                siblings.append((child.name, child.resolve()))
+    for label, wt_git_dir in siblings:
+        for name in ROOT_REFS:
+            ref_path = wt_git_dir / name
+            if not ref_path.is_file():
+                continue
+            raw = ref_path.read_bytes().strip()
+            key = f"worktree/{label}/{name}"
+            if OBJECT_ID.fullmatch(raw):
+                found[key] = raw.decode("ascii")
+            elif raw.startswith(b"ref: "):
+                target = raw[5:].decode("utf-8", errors="replace").strip()
+                oid = read_git(source, "rev-parse", "--verify", "--end-of-options", target)
+                found[key] = oid.decode("ascii").strip()
+            else:
+                raise PreflightError(f"Invalid Git {key} content. Expected an object ID or symref")
+        for name in MULTI_TARGET_REFS:
+            ref_path = wt_git_dir / name
+            if not ref_path.is_file():
+                continue
+            key = f"worktree/{label}/{name}"
+            targets = _parse_pseudoref_bytes(ref_path.read_bytes(), name, key)
+            if targets:
+                found[key] = targets if len(targets) > 1 else targets[0]
 
 
 def read_refs(source):
@@ -54,6 +93,7 @@ def read_refs(source):
         targets = read_pseudoref_targets(source, name)
         if targets:
             found[name] = targets if len(targets) > 1 else targets[0]
+    _read_sibling_worktree_root_refs(source, found)
     return found
 
 

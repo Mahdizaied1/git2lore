@@ -1,12 +1,16 @@
 """Test remote Lore URL validation and loopback remote migration/verification."""
 
+import base64
 import hashlib
+import http.server
 import importlib.util
 import json
 import os
+import shutil
 import socket
 import subprocess
 import sys
+import threading
 import time
 import unittest
 from pathlib import Path
@@ -22,12 +26,29 @@ from experiments.phase0.git_fixture import (
     sign_commit,
 )
 from git2lore.preflight import PreflightError
-from git2lore.remote import parse_remote_url, wait_for_remote_branches
+from git2lore.remote import parse_remote_url, redact_secrets, resolve_remote_auth, wait_for_remote_branches
 
 ROOT = Path(__file__).resolve().parents[1]
 LORE_CLI = os.environ.get("GIT2LORE_LORE_CLI")
 LORE_SERVER = os.environ.get("GIT2LORE_LORE_SERVER")
 SDK_AVAILABLE = importlib.util.find_spec("lore") is not None
+
+
+def _find_openssl():
+    found = shutil.which("openssl")
+    if found:
+        return found
+    for candidate in (r"C:\Program Files\Git\usr\bin\openssl.exe", r"C:\Program Files\Git\mingw64\bin\openssl.exe"):
+        if Path(candidate).is_file():
+            return candidate
+    return None
+
+
+OPENSSL = _find_openssl()
+
+
+def _b64u(data: bytes) -> str:
+    return base64.urlsafe_b64encode(data).rstrip(b"=").decode("ascii")
 
 
 def _free_port():
@@ -38,7 +59,7 @@ def _free_port():
 
 class RemoteUrlTest(unittest.TestCase):
     def test_accepts_supported_remote_urls(self):
-        for scheme in ("grpc", "grpcs", "quic", "quics"):
+        for scheme in ("lore", "lores", "grpc", "grpcs"):
             server, name, normalized = parse_remote_url(f"{scheme}://127.0.0.1:50051/sample-repo")
             self.assertEqual(server, f"{scheme}://127.0.0.1:50051")
             self.assertEqual(name, "sample-repo")
@@ -49,6 +70,8 @@ class RemoteUrlTest(unittest.TestCase):
             "",
             "http://127.0.0.1:50051/repo",
             "https://127.0.0.1:50051/repo",
+            "quic://127.0.0.1:50051/repo",
+            "quics://127.0.0.1:50051/repo",
             "grpc://user:pass@127.0.0.1:50051/repo",
             "grpc://127.0.0.1:50051",
             "grpc://127.0.0.1:50051/",
@@ -61,6 +84,50 @@ class RemoteUrlTest(unittest.TestCase):
             with self.subTest(url=bad):
                 with self.assertRaises(PreflightError):
                     parse_remote_url(bad)
+
+    def test_resolve_remote_auth_and_secret_redaction(self):
+        with self.assertRaises(PreflightError):
+            resolve_remote_auth(None, auth_mode="oidc")
+        with self.assertRaises(PreflightError):
+            resolve_remote_auth(None, ca_cert=Path("ca.pem"))
+
+        with TemporaryDirectory(prefix="git2lore-auth-unit-") as directory:
+            root = Path(directory)
+            ca = root / "ca.pem"
+            ca.write_text("dummy ca", encoding="utf-8")
+            tok = root / "access.tok"
+            tok.write_text("synthetic-secret-token-xyz\n", encoding="utf-8")
+            bad_tok = root / "bad.tok"
+            bad_tok.write_text("line1\nline2\n", encoding="utf-8")
+            empty_tok = root / "empty.tok"
+            empty_tok.write_text("\n", encoding="utf-8")
+
+            # Refuse tokens over plaintext non-loopback schemes.
+            for url in ("grpc://example.com:50051/repo", "lore://example.com:50051/repo"):
+                with self.assertRaisesRegex(PreflightError, "plaintext"):
+                    resolve_remote_auth(url, access_token_file=tok)
+
+            # Allow tokens over TLS non-loopback and loopback plaintext.
+            auth_tls = resolve_remote_auth("grpcs://example.com:50051/repo", ca_cert=ca, access_token_file=tok, auth_mode="oidc", identity="ci-bot")
+            self.assertEqual(auth_tls.access_token, "synthetic-secret-token-xyz")
+            self.assertEqual(auth_tls.auth_mode, "oidc")
+            self.assertEqual(auth_tls.identity, "ci-bot")
+            self.assertEqual(auth_tls.ca_cert, ca.resolve())
+            self.assertIn("[REDACTED]", redact_secrets("failed token synthetic-secret-token-xyz here", auth_tls))
+            self.assertNotIn("synthetic-secret-token-xyz", redact_secrets("failed token synthetic-secret-token-xyz here", auth_tls))
+
+            auth_loop = resolve_remote_auth("grpc://127.0.0.1:50051/repo", access_token_file=tok)
+            self.assertEqual(auth_loop.access_token, "synthetic-secret-token-xyz")
+
+            for bad_file in (root / "missing.tok", bad_tok, empty_tok):
+                with self.assertRaises(PreflightError) as ctx:
+                    resolve_remote_auth("grpcs://127.0.0.1:50051/repo", access_token_file=bad_file)
+                self.assertNotIn("line1", str(ctx.exception))
+
+            with self.assertRaises(PreflightError):
+                resolve_remote_auth("grpcs://127.0.0.1:50051/repo", ca_cert=root / "missing.pem")
+            with self.assertRaises(PreflightError):
+                resolve_remote_auth("grpcs://127.0.0.1:50051/repo", auth_mode="invalid")
 
     def test_migrate_remote_requires_lore_cli(self):
         with TemporaryDirectory(prefix="git2lore-remote-cli-") as directory:
@@ -87,7 +154,7 @@ class RemoteUrlTest(unittest.TestCase):
             {"main": {"latest": hashes["c1"]}},
             {"main": {"latest": hashes["c1"]}, "feat": {"latest": hashes["c2"]}},
         ])
-        with patch("git2lore.remote.inspect_remote_branches", side_effect=lambda *_: next(snapshots)), \
+        with patch("git2lore.remote.inspect_remote_branches", side_effect=lambda *_, **__: next(snapshots)), \
              patch("git2lore.remote.time.sleep"):
             wait_for_remote_branches(None, None, expected, hashes, timeout=5.0, interval=0.0)
 
@@ -465,3 +532,253 @@ finally:
         bad_ver = self.command("verify", "--remote-url", url)
         self.assertEqual(bad_ver.returncode, 1)
         self.assertIn("branch names differ", json.loads(bad_ver.stdout)["errors"][0])
+
+
+@unittest.skipUnless(
+    LORE_CLI and LORE_SERVER and SDK_AVAILABLE and OPENSSL,
+    "Requires pinned Lore SDK, GIT2LORE_LORE_CLI, GIT2LORE_LORE_SERVER, and OpenSSL",
+)
+class RemoteTlsAndAuthLoopbackTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._temp = TemporaryDirectory(prefix="git2lore-tls-auth-server-")
+        cls.addClassCleanup(cls._temp.cleanup)
+        root = Path(cls._temp.name)
+        ca_key, cls.ca_cert = root / "ca.key", root / "ca.crt"
+        srv_key, srv_csr, srv_crt = root / "srv.key", root / "srv.csr", root / "srv.crt"
+        ext_cfg = root / "ext.cnf"
+        ext_cfg.write_text(
+            "[v3_req]\nsubjectAltName=IP:127.0.0.1,DNS:localhost\n"
+            "keyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+            encoding="utf-8",
+        )
+        subprocess.run(
+            [OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(ca_key),
+             "-out", str(cls.ca_cert), "-days", "1", "-subj", "/CN=git2lore-test-ca"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [OPENSSL, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(srv_key),
+             "-out", str(srv_csr), "-subj", "/CN=localhost"],
+            check=True, capture_output=True,
+        )
+        subprocess.run(
+            [OPENSSL, "x509", "-req", "-in", str(srv_csr), "-CA", str(cls.ca_cert), "-CAkey", str(ca_key),
+             "-CAcreateserial", "-out", str(srv_crt), "-days", "1", "-extfile", str(ext_cfg), "-extensions", "v3_req"],
+            check=True, capture_output=True,
+        )
+
+        cls._jwt_key = root / "jwt.key"
+        subprocess.run(
+            [OPENSSL, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(cls._jwt_key)],
+            check=True, capture_output=True,
+        )
+        mod_hex = subprocess.check_output(
+            [OPENSSL, "rsa", "-in", str(cls._jwt_key), "-modulus", "-noout"], text=True
+        ).strip().split("=")[1]
+        jwks_port = _free_port()
+        cls.issuer = f"http://127.0.0.1:{jwks_port}"
+        jwks_bytes = json.dumps({"keys": [{
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "test-key-1",
+            "n": _b64u(bytes.fromhex(mod_hex)), "e": _b64u((65537).to_bytes(3, "big")),
+        }]}).encode("utf-8")
+        oidc_bytes = json.dumps({"issuer": cls.issuer, "jwks_uri": f"{cls.issuer}/jwks.json"}).encode("utf-8")
+
+        class OidcHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = oidc_bytes if "openid-configuration" in self.path else jwks_bytes
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        cls._httpd = http.server.HTTPServer(("127.0.0.1", jwks_port), OidcHandler)
+        threading.Thread(target=cls._httpd.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls._httpd.shutdown)
+
+        now = int(time.time())
+        cls.good_token = cls._make_jwt({"iss": cls.issuer, "aud": "lore-test", "sub": "test-user", "iat": now - 10, "exp": now + 3600})
+        cls.bad_token = cls._make_jwt({"iss": cls.issuer, "aud": "wrong-aud", "sub": "test-user", "iat": now - 10, "exp": now + 3600})
+        cls.good_token_file = root / "good.tok"
+        cls.bad_token_file = root / "bad.tok"
+        cls.good_token_file.write_text(cls.good_token + "\n", encoding="utf-8")
+        cls.bad_token_file.write_text(cls.bad_token + "\n", encoding="utf-8")
+
+        cls.rpc_port = _free_port()
+        http_port = _free_port()
+        cfg_dir = root / "config"
+        store_dir = root / "store"
+        cfg_dir.mkdir()
+        store_dir.mkdir()
+        (cfg_dir / "local.toml").write_text(
+            f"""[server.quic]
+host = "127.0.0.1"
+port = {cls.rpc_port}
+[server.quic.certificate]
+cert_file = "{srv_crt.as_posix()}"
+pkey_file = "{srv_key.as_posix()}"
+[server.grpc]
+host = "127.0.0.1"
+port = {cls.rpc_port}
+verify_client_certs = false
+[server.grpc.certificate]
+cert_file = "{srv_crt.as_posix()}"
+pkey_file = "{srv_key.as_posix()}"
+[server.http]
+host = "127.0.0.1"
+port = {http_port}
+health_only = true
+[server.auth]
+jwt_issuer = ["{cls.issuer}"]
+jwt_audience = ["lore-test"]
+implicit_actions = ["read", "write", "admin"]
+baseline_access = "reachable"
+[server.auth.oidc]
+client_id = "lore-test-client"
+[immutable_store.local]
+path = "{store_dir.as_posix()}"
+[mutable_store.local]
+path = "{store_dir.as_posix()}"
+[lock_store.local]
+path = "{store_dir.as_posix()}"
+""",
+            encoding="utf-8",
+        )
+        cls._server_log = (root / "server.log").open("wb")
+        cls.addClassCleanup(cls._server_log.close)
+        cls._server = subprocess.Popen(
+            [LORE_SERVER, "--config", str(cfg_dir), "--env", "local"],
+            stdout=cls._server_log, stderr=subprocess.STDOUT,
+        )
+
+        def stop_server():
+            if cls._server.poll() is None:
+                cls._server.terminate()
+                try:
+                    cls._server.wait(timeout=10)
+                except subprocess.TimeoutExpired:
+                    cls._server.kill()
+                    cls._server.wait(timeout=10)
+
+        cls.addClassCleanup(stop_server)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if cls._server.poll() is not None:
+                cls._server_log.flush()
+                detail = (root / "server.log").read_text("utf-8", errors="replace")[-1200:]
+                raise RuntimeError(f"TLS/auth loreserver exited early:\n{detail}")
+            try:
+                with socket.create_connection(("127.0.0.1", cls.rpc_port), timeout=1):
+                    return
+            except OSError:
+                time.sleep(0.2)
+        raise RuntimeError("TLS/auth loreserver did not accept loopback connections within 30s")
+
+    @classmethod
+    def _make_jwt(cls, claims):
+        hdr = _b64u(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "test-key-1"}, separators=(",", ":")).encode("utf-8"))
+        body = _b64u(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+        sig = subprocess.check_output([OPENSSL, "dgst", "-sha256", "-sign", str(cls._jwt_key)], input=f"{hdr}.{body}".encode("ascii"))
+        return f"{hdr}.{body}.{_b64u(sig)}"
+
+    def setUp(self):
+        temp = TemporaryDirectory(prefix="git2lore-tls-case-")
+        self.addCleanup(temp.cleanup)
+        self.workspace = Path(temp.name)
+        self.source = self.workspace / "git"
+        self.output = self.workspace / "out"
+        create_git_fixture(self.source)
+
+    def _run(self, subcommand, *arguments, env_extra=None, output=None):
+        env = dict(os.environ)
+        for key in ("SSL_CERT_FILE", "LORE_ACCESS_TOKEN", "LORE_IDENTITY_TOKEN", "LORE_AUTH_MODE"):
+            env.pop(key, None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "git2lore", subcommand, "--source", str(self.source),
+             "--tip", "refs/heads/main", "--output", str(output or self.output), "--lore", LORE_CLI, *arguments],
+            cwd=ROOT, env=env, capture_output=True, encoding="utf-8", timeout=180,
+        )
+
+    def test_tls_and_jwt_auth_end_to_end_and_secret_hygiene(self):
+        url_grpc = f"grpcs://127.0.0.1:{self.rpc_port}/tls-grpc-repo"
+        url_lore = f"lores://127.0.0.1:{self.rpc_port}/tls-lore-repo"
+        before = directory_fingerprint(self.source)
+
+        # 1. Missing CA cert must fail TLS verification before creating output.
+        no_ca_out = self.workspace / "no_ca"
+        no_ca = self._run("migrate", "--remote-url", url_grpc, "--access-token-file", str(self.good_token_file), output=no_ca_out)
+        self.assertEqual(no_ca.returncode, 1)
+        self.assertFalse(no_ca_out.exists())
+        self.assertNotIn(self.good_token, no_ca.stderr)
+
+        # 2. Valid CA cert without token must fail authentication before creating output.
+        no_tok_out = self.workspace / "no_tok"
+        no_tok = self._run("migrate", "--remote-url", url_grpc, "--ca-cert", str(self.ca_cert), output=no_tok_out)
+        self.assertEqual(no_tok.returncode, 1)
+        self.assertIn("Not authenticated", no_tok.stderr)
+        self.assertFalse(no_tok_out.exists())
+
+        # 3. Wrong-audience token must fail authorization and never leak token text.
+        bad_tok_out = self.workspace / "bad_tok"
+        bad_tok = self._run(
+            "migrate", "--remote-url", url_grpc, "--ca-cert", str(self.ca_cert),
+            "--access-token-file", str(self.bad_token_file), output=bad_tok_out,
+        )
+        self.assertEqual(bad_tok.returncode, 1)
+        self.assertNotIn(self.bad_token, bad_tok.stdout + bad_tok.stderr)
+        self.assertFalse(bad_tok_out.exists())
+
+        # 4. Valid CA cert + --access-token-file succeeds over grpcs:// with --progress!
+        migrated = self._run(
+            "migrate", "--remote-url", url_grpc, "--ca-cert", str(self.ca_cert),
+            "--access-token-file", str(self.good_token_file), "--progress",
+        )
+        self.assertEqual(migrated.returncode, 0, migrated.stderr)
+        mapping = json.loads(migrated.stdout)
+        self.assertEqual(mapping["remote_url"], url_grpc)
+        self.assertIn("[git2lore] preflight:", migrated.stderr)
+        self.assertIn("[git2lore] migrate: 3/3 (100%)", migrated.stderr)
+        self.assertIn("[git2lore] push:", migrated.stderr)
+        self.assertNotIn(self.good_token, migrated.stdout + migrated.stderr)
+
+        # Neither plan.json nor mapping.json may contain tokens or CA/token paths.
+        for name in ("plan.json", "mapping.json"):
+            content = (self.output / name).read_text(encoding="utf-8")
+            self.assertNotIn(self.good_token, content)
+            self.assertNotIn(str(self.ca_cert), content)
+            self.assertNotIn(str(self.good_token_file), content)
+
+        verified = self._run(
+            "verify", "--remote-url", url_grpc, "--ca-cert", str(self.ca_cert),
+            "--access-token-file", str(self.good_token_file), "--progress",
+        )
+        self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+        report = json.loads(verified.stdout)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(len(report["revisions"]), 3)
+        self.assertIn("[git2lore] verify: 3/3 (100%)", verified.stderr)
+        self.assertNotIn(self.good_token, verified.stdout + verified.stderr)
+
+        # 5. Stale/mismatched remote URL on --resume must fail cleanly without touching the server.
+        mismatched_resume = self._run(
+            "migrate", "--resume", "--remote-url", url_lore, "--ca-cert", str(self.ca_cert),
+            "--access-token-file", str(self.good_token_file),
+        )
+        self.assertEqual(mismatched_resume.returncode, 1)
+        self.assertIn("differs from plan.json", mismatched_resume.stderr)
+
+        # 6. lores:// with env vars (SSL_CERT_FILE + LORE_ACCESS_TOKEN) also works end-to-end.
+        out_lore = self.workspace / "out_lore"
+        env_auth = {"SSL_CERT_FILE": str(self.ca_cert), "LORE_ACCESS_TOKEN": self.good_token}
+        mig_lore = self._run("migrate", "--remote-url", url_lore, env_extra=env_auth, output=out_lore)
+        self.assertEqual(mig_lore.returncode, 0, mig_lore.stderr)
+        ver_lore = self._run("verify", "--remote-url", url_lore, env_extra=env_auth, output=out_lore)
+        self.assertEqual(ver_lore.returncode, 0, ver_lore.stdout + ver_lore.stderr)
+        self.assertEqual(json.loads(ver_lore.stdout)["status"], "pass")
+        self.assertEqual(directory_fingerprint(self.source), before)
