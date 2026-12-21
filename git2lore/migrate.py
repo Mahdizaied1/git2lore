@@ -65,6 +65,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
         parse_remote_url,
         require_fresh_remote,
         validate_remote_for_push,
+        wait_for_remote_branches,
     )
     from .verify import copy_lore_store, verify_local_store
 
@@ -180,6 +181,10 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
                 )
             if len(set(hashes.values())) != len(plan.parents):
                 raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
+            if normalized_remote is not None:
+                with TemporaryDirectory(prefix="git2lore-remote-confirm-") as temp_confirm:
+                    copy_lore_store(destination / "lore", Path(temp_confirm))
+                    wait_for_remote_branches(cli.resolve(), Path(temp_confirm), expected_tips, hashes)
             mapping = migration_mapping(plan, hashes, all_branches, pointers, excluded, signed,
                                         remote_url=normalized_remote)
             write_json(manifest, mapping)

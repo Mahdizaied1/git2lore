@@ -22,7 +22,7 @@ from experiments.phase0.git_fixture import (
     sign_commit,
 )
 from git2lore.preflight import PreflightError
-from git2lore.remote import parse_remote_url
+from git2lore.remote import parse_remote_url, wait_for_remote_branches
 
 ROOT = Path(__file__).resolve().parents[1]
 LORE_CLI = os.environ.get("GIT2LORE_LORE_CLI")
@@ -75,6 +75,26 @@ class RemoteUrlTest(unittest.TestCase):
             self.assertEqual(result.returncode, 1)
             self.assertIn("requires --lore", result.stderr)
             self.assertFalse(output.exists())
+
+    def test_wait_for_remote_branches_retries_lag_and_fails_on_divergence(self):
+        from unittest.mock import patch
+
+        expected = {"main": "c1", "feat": "c2"}
+        hashes = {"c1": "a" * 64, "c2": "b" * 64}
+        zero = "0" * 64
+        snapshots = iter([
+            {"main": {"latest": zero}},
+            {"main": {"latest": hashes["c1"]}},
+            {"main": {"latest": hashes["c1"]}, "feat": {"latest": hashes["c2"]}},
+        ])
+        with patch("git2lore.remote.inspect_remote_branches", side_effect=lambda *_: next(snapshots)), \
+             patch("git2lore.remote.time.sleep"):
+            wait_for_remote_branches(None, None, expected, hashes, timeout=5.0, interval=0.0)
+
+        divergent = {"main": {"latest": "d" * 64}}
+        with patch("git2lore.remote.inspect_remote_branches", return_value=divergent):
+            with self.assertRaises(PreflightError):
+                wait_for_remote_branches(None, None, expected, hashes, timeout=5.0, interval=0.0)
 
 
 @unittest.skipUnless(

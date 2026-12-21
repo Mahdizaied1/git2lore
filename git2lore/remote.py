@@ -1,5 +1,6 @@
 """Helpers for remote-bound Lore repositories and independent server verification."""
 
+import time
 import tomllib
 from urllib.parse import urlsplit
 
@@ -99,3 +100,19 @@ def validate_remote_for_push(remote_branches, expected_tips, hashes) -> set[str]
         elif latest != ZERO_HASH:
             raise PreflightError(f"Remote Lore branch {name!r} has a divergent tip {latest}; refusing to overwrite")
     return already_pushed
+
+
+def wait_for_remote_branches(cli, repository, expected_tips, hashes, timeout=15.0, interval=0.25) -> None:
+    """Confirm that loreserver's branch listing exposes every pushed branch and tip."""
+    deadline = time.monotonic() + timeout
+    while True:
+        branches = inspect_remote_branches(cli, repository)
+        already = validate_remote_for_push(branches, expected_tips, hashes)
+        if already == expected_tips.keys():
+            return
+        if time.monotonic() >= deadline:
+            missing = sorted(expected_tips.keys() - already)
+            raise PreflightError(
+                f"Remote Lore server did not publish all expected branch tips within {timeout:.0f}s: {missing}"
+            )
+        time.sleep(interval)
