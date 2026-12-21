@@ -161,6 +161,27 @@ migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] =
         self.assertEqual(json.loads(report.stdout)["errors"], [])
         self.assertEqual(directory_fingerprint(self.source), before)
 
+    def test_preserves_case_only_renames_with_nested_edits(self):
+        git(self.source, "mv", "assets", "rename-temp")
+        git(self.source, "mv", "rename-temp", "Assets")
+        git(self.source, "mv", "Assets/data.bin", "rename-temp")
+        git(self.source, "mv", "rename-temp", "Assets/Data.bin")
+        git(self.source, "mv", "stable.txt", "rename-temp")
+        git(self.source, "mv", "rename-temp", "Stable.txt")
+        (self.source / "Assets" / "Data.bin").write_bytes(b"\0updated\xff\r\n")
+        self.set_executable("Assets/Data.bin")
+        (self.source / "Assets" / "café.txt").unlink()
+        (self.source / "Assets" / "added").write_bytes(b"new under moved parent\n")
+        self.commit("Change spelling, contents and mode")
+        before = directory_fingerprint(self.source)
+
+        migration = self.command("migrate")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        report = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(json.loads(report.stdout)["revisions"][-1]["files_checked"], 3)
+        self.assertEqual(directory_fingerprint(self.source), before)
+
     def add_executable_history(self):
         (self.source / "tool.sh").write_bytes(b"#!/bin/sh\necho tool\n")
         self.set_executable("tool.sh")

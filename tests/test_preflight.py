@@ -71,6 +71,15 @@ class PreflightTest(unittest.TestCase):
         self.assertEqual(accepted.returncode, 0, accepted.stderr)
         self.assertEqual(json.loads(accepted.stdout)["commits"], self.commits)
 
+    def test_refuses_unicode_normalization_only_rename(self):
+        oid = git(self.source, "rev-parse", "HEAD:stable.txt").strip()
+        tip = self.commits[-1]
+        for name in ("café.txt", "cafe\u0301.txt"):
+            tree = git(self.source, "mktree", "-z",
+                       payload=b"100644 blob " + oid + b"\t" + name.encode("utf-8") + b"\0").decode("ascii").strip()
+            tip = self.commit_tree("Use a different spelling", tree, tip)
+        self.assert_rejected(self.run_preflight(tip), "changes the Unicode normalization")
+
     def test_limits_history_to_selected_tip(self):
         result = self.run_preflight(self.commits[1])
         self.assertEqual(result.returncode, 0, result.stderr)

@@ -24,6 +24,8 @@ from lore.types.args import (
     LoreRevisionTreeMetadataSetEntry,
     LoreRevisionTreeModifyArgs,
     LoreRevisionTreeModifyEntry,
+    LoreRevisionTreeMoveArgs,
+    LoreRevisionTreeMoveEntry,
     LoreRevisionTreeResolvePathArgs,
     LoreStorageCloseArgs,
     LoreStorageFlushArgs,
@@ -111,8 +113,36 @@ def file_mode(payload):
     return getattr(payload, "mode", 0o644)
 
 
+def apply_case_renames(settings, tree, previous, current):
+    added = {path.as_posix().casefold(): path for path in current.keys() - previous.keys()}
+    removed = {path.as_posix().casefold(): path for path in previous.keys() - current.keys()}
+    renamed = {removed[key]: added[key] for key in added.keys() & removed.keys()}
+    if not renamed:
+        return previous
+
+    # Walk parents first so a child can be resolved at its parent's new spelling.
+    remapped = {}
+    snapshot = {}
+    for path in sorted(previous):
+        parent = remapped.get(path.parent, path.parent)
+        existing = parent / path.name
+        target = renamed.get(path, existing)
+        if target != existing:
+            parent_name = "" if parent == PurePosixPath(".") else parent.as_posix()
+            move = LoreRevisionTreeMoveEntry(
+                node_id=resolve_node(settings, tree, existing.as_posix()),
+                destination_parent_id=resolve_node(settings, tree, parent_name),
+                dst_name=target.name,
+            )
+            Lore.revision_tree_move(settings, LoreRevisionTreeMoveArgs(handle=tree, entries=[move])).wait()
+        remapped[path] = target
+        snapshot[target] = previous[path]
+    return snapshot
+
+
 def update_tree(settings, tree, store, repository_id, previous, current, read_payload):
     """Paths map to file payload identifiers, optionally carrying a mode, and None for directories."""
+    previous = apply_case_renames(settings, tree, previous, current)
     shared = previous.keys() & current.keys()
     replaced = {path for path in shared if (previous[path] is None) != (current[path] is None)}
     removed = (previous.keys() - current.keys()) | replaced

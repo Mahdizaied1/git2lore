@@ -101,8 +101,9 @@ def portable_paths(snapshot, commit):
 
 def validate_transition(commit, previous_paths, paths):
     for key in previous_paths.keys() & paths.keys():
-        if previous_paths[key] != paths[key]:
-            raise PreflightError(f"Commit {commit} changes only the case or normalization of {paths[key]}")
+        previous, current = previous_paths[key], paths[key]
+        if previous != current and previous.as_posix().casefold() != current.as_posix().casefold():
+            raise PreflightError(f"Commit {commit} changes the Unicode normalization of {current}")
 
 
 def object_sizes(source, objects):
