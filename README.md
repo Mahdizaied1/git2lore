@@ -1,8 +1,21 @@
 # git2lore
 
-git2lore recreates a selected Git history in a new, local, offline [Lore](https://github.com/EpicGames/lore) repository. It handles linear histories, or all local branches with two-parent merges, plus local Git LFS payloads. A separate verifier reads the result back through the standalone Lore CLI and compares the revision graph, paths, file bytes, file modes and metadata with Git.
+git2lore recreates a selected Git history in a new, local, offline [Lore](https://github.com/EpicGames/lore) repository—with zero third-party runtime dependencies in its core package and independent revision-by-revision verification through the standalone Lore CLI.
 
-This is an experimental alpha (`0.1.0a1`). It is pinned to Lore `0.16.0` and has been validated on Windows x64 and Linux x64 only. It refuses Git features it cannot reproduce exactly, rather than dropping them. Tags, notes and commit signatures can be left out only with an explicit option, and whatever is left out is recorded. Keep your Git repository: git2lore never modifies it, and nothing here is a substitute for a backup.
+> **Status (`0.1.0a1`):** Offline migration and independent verification are validated on Windows x64 and Ubuntu 24.04 x64 (pinned to Lore `0.16.0`). Remote server migration (`--remote-url`) is **experimental** due to upstream `loreserver 0.16.0` crash-durability limitations (`#290`, `#289`). macOS is deferred and untested.
+
+Keep your source Git repository intact: `git2lore` never modifies it, refuses unsupported Git features instead of dropping them silently, and records any explicitly excluded tags, notes, signatures, or non-branch refs.
+
+## Try the reproducible game demo (`Starfield Dodger`)
+
+No game project, Lore repository, or Lore server required. Run our self-contained, copyright-free game demo to see `git2lore` install from the wheel, download the pinned Lore CLI, migrate a multi-branch/LFS repository, verify every revision, prove source immutability, and continue native development in Lore:
+
+- Windows PowerShell: `.\demo\run_demo.ps1 -WheelPath .\dist\git2lore-0.1.0a1-py3-none-any.whl`
+- Ubuntu / Linux Bash: `./demo/run_demo.sh --wheel ./dist/git2lore-0.1.0a1-py3-none-any.whl`
+
+See [`demo/README.md`](demo/README.md) and captured outputs in [`demo/evidence/`](demo/evidence/).
+
+![Starfield Dodger git2lore demo capture](demo/evidence/starfield_demo.gif)
 
 ## Requirements
 
@@ -60,7 +73,12 @@ A fresh `git clone` typically creates only one local branch (for example `main` 
 
 To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume verifies the revisions already written before appending and preserves their Lore IDs. If the plan exists and the Lore directory is empty, it can initialize the store and continue. A changed plan or divergent store is refused. If the store was partially initialized and cannot be read, keep the directory for diagnosis and start again with a fresh `--output`.
 
-### Remote Lore server migration (TLS, auth, and loopback)
+### Offline vs. remote migration (experimental)
+
+| Mode | Recommended? | Durability & verification notes |
+| --- | --- | --- |
+| **Offline local (`migrate` → `verify`)** | **Yes (primary)** | Writes 100% of historical revision bytes into a self-contained local Lore store. Unaffected by server flush delays or thin-clone missing history (`EpicGames/lore#251`). |
+| **Remote server (`--remote-url`)** | **Experimental** | Writes and verifies the full graph locally before pushing, then verifies via a fresh remote clone. Upstream `loreserver 0.16.0` can lose acknowledged pushes/repositories if killed before `flush_delay_seconds` elapses (`#290`, `#289`). Keep the verified local output as your durable copy. |
 
 Pass `--remote-url <url>` (for example `grpcs://127.0.0.1:50051/my-repo`) and `--lore <lore-cli>` to `migrate` to create a fresh remote-bound Lore repository, write and independently verify the complete graph locally before any push, and publish each branch without `--force`. Supported URL schemes are `lore`, `lores`, `grpc` and `grpcs` (empirically supported by `lore 0.16.0+3224`); embedded credentials, query/fragment components and multi-segment paths are refused. Existing remote repositories and divergent remote branches are refused without overwriting.
 
@@ -134,6 +152,8 @@ python -B experiments/phase0/test_phase0.py --lore <new-cli-path>
 Set `GIT2LORE_STRESS=1` to enlarge the large-payload test to a 64 MiB Git blob, a 48 MiB LFS payload and over a thousand paths. The integration tests create disposable repositories and fingerprint them to show that the Git source and finished Lore output are not modified. `RELEASING.md`, `LEARNING.md` and `experiments/phase0/README.md` in the source distribution describe the release checks, the code paths and the original feasibility experiment.
 
 Source and issues: [github.com/Mahdizaied1/git2lore](https://github.com/Mahdizaied1/git2lore).
+
+See [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), and [`demo/README.md`](demo/README.md) for release history, contribution rules, security reporting, and the reproducible game demo.
 
 ## License
 

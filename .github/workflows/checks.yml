@@ -12,10 +12,11 @@ jobs:
   test:
     strategy:
       fail-fast: false
+      # macOS validation is deferred for 0.1.0a1.
       matrix:
-        runner: [windows-2022, ubuntu-24.04, macos-15]
+        runner: [windows-2022, ubuntu-24.04]
     runs-on: ${{ matrix.runner }}
-    timeout-minutes: 20
+    timeout-minutes: 25
     defaults:
       run:
         shell: pwsh
@@ -26,21 +27,36 @@ jobs:
       - uses: actions/setup-python@v6
         with:
           python-version: '3.12'
-      - name: Install the package and SDK
+      - name: Install package, pinned SDK, and build tools
         run: python -m pip install '.[lore]' cffi==2.1.1 pycparser==3.12 build twine
-      - name: Download the pinned CLI
+      - name: Download pinned Lore CLI and server binaries
         run: |
-          $name = if ($IsWindows) { 'lore.exe' } else { 'lore' }
-          $cli = Join-Path $env:RUNNER_TEMP $name
-          python -B scripts/fetch_lore.py --output $cli
+          $ext = if ($IsWindows) { '.exe' } else { '' }
+          $cli = Join-Path $env:RUNNER_TEMP "lore$ext"
+          $srv = Join-Path $env:RUNNER_TEMP "loreserver$ext"
+          git2lore fetch-lore --output $cli
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          git2lore fetch-lore --server --output $srv
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           "GIT2LORE_LORE_CLI=$cli" >> $env:GITHUB_ENV
-      - name: Test migrations and interrupted recovery
+          "GIT2LORE_LORE_SERVER=$srv" >> $env:GITHUB_ENV
+      - name: Run full product, reliability, and remote loopback test suite
         run: python -B -m unittest discover -s tests -v
-      - name: Test the Phase 0 experiment
+      - name: Run Phase 0 experiment
         run: python -B experiments/phase0/test_phase0.py --lore $env:GIT2LORE_LORE_CLI
-      - name: Build and check distributions locally
+      - name: Build and strictly check wheel and sdist
         run: |
           python -m build
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           python -m twine check --strict (Get-ChildItem dist -File).FullName
+      - name: Clean wheel install smoke check
+        run: |
+          $whl = (Get-ChildItem dist -Filter '*.whl' | Select-Object -First 1).FullName
+          $venv = Join-Path $env:RUNNER_TEMP 'smoke-venv'
+          python -m venv $venv
+          $py = if ($IsWindows) { Join-Path $venv 'Scripts\python.exe' } else { Join-Path $venv 'bin/python' }
+          $g2l = if ($IsWindows) { Join-Path $venv 'Scripts\git2lore.exe' } else { Join-Path $venv 'bin/git2lore' }
+          & $py -m pip install --quiet "${whl}[lore]"
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+          & $g2l --version
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }

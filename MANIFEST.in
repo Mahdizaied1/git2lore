@@ -1,4 +1,5 @@
-include LEARNING.md RELEASING.md
+include CHANGELOG.md CONTRIBUTING.md LEARNING.md RELEASING.md SECURITY.md
+recursive-include demo *.md *.py *.ps1 *.sh *.txt *.json *.gif
 recursive-include experiments *.md *.py
 recursive-include scripts *.py
 recursive-include tests *.py

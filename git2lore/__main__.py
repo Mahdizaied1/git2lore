@@ -71,7 +71,10 @@ class _ProgressReporter:
 def _add_remote_options(parser):
     parser.add_argument(
         "--remote-url",
-        help="Lore server repository URL (lore://, lores://, grpc://, or grpcs://) to publish to or verify",
+        help=(
+            "Experimental: Lore server repository URL (lore://, lores://, grpc://, or grpcs://) to publish to or verify. "
+            "Upstream loreserver 0.16.0 can lose recent acknowledged writes on sudden crash before flush_delay_seconds elapses"
+        ),
     )
     parser.add_argument(
         "--ca-cert",

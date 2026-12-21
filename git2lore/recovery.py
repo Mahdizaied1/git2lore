@@ -120,18 +120,25 @@ def recover(source, destination, cli, plan, remote_url=None):
     with TemporaryDirectory(prefix="git2lore-resume-") as temporary:
         repository = Path(temporary)
         copy_lore_store(lore, repository)
-        with lore_service_session(cli, enabled=len(plan.parents) >= 8) as service_env:
-            repo_id, branches = inspect_lore_state(cli, repository, fast_local=True, service_env=service_env)
-            hashes, entries = discover_revisions(
-                cli, repository, plan.parents, (entry["latest"] for entry in branches.values()),
-                fast_local=True, service_env=service_env,
-            )
-            check_branch_progress(plan, hashes, branches)
-            report = {"errors": [], "revisions": []}
-            verify_committed_revisions(
-                report, cli, repository, source, plan, hashes, entries, branches,
-                fast_local=True, service_env=service_env,
-            )
-            if report["errors"]:
-                raise PreflightError(f"Persisted Lore revisions failed resume verification: {report['errors']}")
-            return Progress(repo_id, hashes, branches)
+        try:
+            with lore_service_session(cli, enabled=len(plan.parents) >= 8) as service_env:
+                repo_id, branches = inspect_lore_state(cli, repository, fast_local=True, service_env=service_env)
+                hashes, entries = discover_revisions(
+                    cli, repository, plan.parents, (entry["latest"] for entry in branches.values()),
+                    fast_local=True, service_env=service_env,
+                )
+                check_branch_progress(plan, hashes, branches)
+                report = {"errors": [], "revisions": []}
+                verify_committed_revisions(
+                    report, cli, repository, source, plan, hashes, entries, branches,
+                    fast_local=True, service_env=service_env,
+                )
+        except RuntimeError as error:
+            raise PreflightError(
+                f"Could not open or inspect the existing Lore store at {lore}. "
+                "Do not edit files inside .lore/ manually; keep this directory for diagnosis "
+                f"and start a fresh migration with a new --output directory.\n{error}"
+            ) from error
+        if report["errors"]:
+            raise PreflightError(f"Persisted Lore revisions failed resume verification: {report['errors']}")
+        return Progress(repo_id, hashes, branches)
