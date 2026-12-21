@@ -106,7 +106,7 @@ Lore stores a caller-defined 13-bit mode per file node and reads bit 0 as the ex
 
 ## Tags and notes
 
-Lore `0.16.0` has no tags or notes. `refs.py` lists `refs/tags/` and `refs/notes/` before any output exists and refuses them unless the caller passes `--exclude-tags` or `--exclude-notes`. Excluded refs and their targets go into `plan.json` and `mapping.json`, so resume refuses a changed set and verify detects one. Lightweight tags point at commits, annotated tags at tag objects, and notes refs at notes commits. The record keeps the ref's direct target in each case. [Ref policy](git2lore/refs.py) · [Tests](tests/test_migration.py)
+Lore `0.16.0` has no tags or notes. `refs.py` lists `refs/tags/` and `refs/notes/` before any output exists and refuses them unless the caller passes `--exclude-tags` or `--exclude-notes`. Excluded refs and their targets go into `plan.json` and `mapping.json`, so resume refuses a changed set and verify detects one. Lightweight tags point at commits, annotated tags at tag objects, and notes refs at notes commits. The record keeps the ref's direct target in each case. The same inventory also refuses replace refs, and refuses remotes, the stash and other non-branch refs unless `--exclude-other-refs` records them. Linear mode refuses a second local branch so that branch cannot be omitted without `--all-branches`. [Ref policy](git2lore/refs.py) · [Tests](tests/test_preflight.py)
 
 ## Commit signatures
 

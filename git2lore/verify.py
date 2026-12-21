@@ -12,7 +12,7 @@ from .graph import branch_plan, graph_mapping
 from .lfs import POINTER_LIMIT, parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
-from .refs import excluded_refs
+from .refs import excluded_refs, require_selected_branches
 
 ZERO_HASH = "0" * 64
 
@@ -290,10 +290,11 @@ def verify_graph(source, selection, output, cli, excluded, exclude):
 
 def verify(source, selection, output, cli, all_branches=False, exclude=frozenset()):
     require_cli_version(cli)
+    tip = resolve_tip(source, selection)
     excluded = excluded_refs(source, exclude)
+    require_selected_branches(source, all_branches)
     if all_branches:
         return verify_graph(source, selection, output, cli, excluded, exclude)
-    tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
     manifest_path = output / "mapping.json"
     if manifest_path.is_symlink() or manifest_path.is_junction():

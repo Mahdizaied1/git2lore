@@ -105,10 +105,12 @@ def preflight(source: Path, selection: str, all_branches: bool = False, exclude=
     from .git_source import inspect_commits, inspect_source
     from .graph import branch_plan
     from .lfs import lfs_objects, provenance
-    from .refs import excluded_refs
+    from .refs import excluded_refs, require_selected_branches
 
     source = source.resolve()
+    tip = resolve_tip(source, selection)
     excluded = excluded_refs(source, exclude)
+    require_selected_branches(source, all_branches)
     lfs_storage = lfs_objects(source)
     if all_branches:
         plan = branch_plan(source, selection)

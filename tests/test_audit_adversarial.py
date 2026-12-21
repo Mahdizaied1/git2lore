@@ -405,13 +405,16 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda blob: g
         before_wt = directory_fingerprint(wt)
 
         nested_in_main = self.source / "nested_from_wt"
-        blocked = self.run_cli("migrate", "--output", str(nested_in_main), source=wt, tip="wt-branch")
+        blocked = self.run_cli("migrate", "--all-branches", "--exclude-other-refs",
+                               "--output", str(nested_in_main), source=wt, tip="wt-branch")
         self.assertEqual(blocked.returncode, 1)
         self.assertIn("outside the source repository", blocked.stderr)
 
-        mig = self.run_cli("migrate", "--output", str(self.output), source=wt, tip="wt-branch")
+        mig = self.run_cli("migrate", "--all-branches", "--exclude-other-refs",
+                           "--output", str(self.output), source=wt, tip="wt-branch")
         self.assertEqual(mig.returncode, 0, mig.stderr)
-        ver = self.run_cli("verify", "--output", str(self.output), "--lore", LORE_CLI, source=wt, tip="wt-branch")
+        ver = self.run_cli("verify", "--all-branches", "--exclude-other-refs",
+                           "--output", str(self.output), "--lore", LORE_CLI, source=wt, tip="wt-branch")
         self.assertEqual(ver.returncode, 0, ver.stdout + ver.stderr)
         self.assertEqual(directory_fingerprint(self.source), before_main)
         self.assertEqual(directory_fingerprint(wt), before_wt)

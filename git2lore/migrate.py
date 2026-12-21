@@ -8,9 +8,9 @@ from tempfile import TemporaryDirectory
 from .git_source import inspect_commits, inspect_source, read_metadata, read_snapshot
 from .graph import branch_plan, graph_mapping, linear_plan
 from .lfs import lfs_storage_root, provenance, read_local_object, stage_local_object
-from .preflight import PreflightError, read_git
+from .preflight import PreflightError, read_git, resolve_tip
 from .recovery import output_lock, recover, saved_plan, write_json
-from .refs import excluded_refs
+from .refs import excluded_refs, require_selected_branches
 
 BUFFER_LIMIT = 8 * 1024 * 1024
 
@@ -74,7 +74,9 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     lfs_storage = (lfs_root / "objects").resolve()
     if destination.is_relative_to(lfs_root) or lfs_root.is_relative_to(destination):
         raise PreflightError("Output must be outside the source Git LFS cache")
+    resolve_tip(source, selection)
     excluded = excluded_refs(source, exclude)
+    require_selected_branches(source, all_branches)
     if all_branches:
         plan = branch_plan(source, selection)
         checked = inspect_commits(source, plan.parents, lfs_storage, exclude)

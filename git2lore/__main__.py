@@ -29,13 +29,18 @@ def main():
                           help="Migrate without Git notes, which Lore cannot represent, and record them as excluded")
         tool.add_argument("--exclude-signatures", action="store_true",
                           help="Migrate signed commits without their gpgsig headers and record which commits were signed")
+        tool.add_argument("--exclude-other-refs", action="store_true",
+                          help="Migrate without remotes, the stash and other non-branch refs, and record them as excluded")
     writer.add_argument("--output", type=Path, required=True, help="New migration output directory")
     writer.add_argument("--resume", action="store_true", help="Verify and resume an existing migration")
     writer.add_argument("--lore", type=Path, help="Path to the standalone Lore CLI when resuming")
     reader.add_argument("--output", type=Path, required=True, help="Directory produced by migrate")
     reader.add_argument("--lore", type=Path, required=True, help="Path to the pinned standalone Lore CLI")
     args = parser.parse_args()
-    exclude = frozenset(kind for kind in ("tags", "notes", "signatures") if getattr(args, f"exclude_{kind}"))
+    exclude = frozenset(
+        kind for kind in ("tags", "notes", "signatures", "other-refs")
+        if getattr(args, f"exclude_{kind.replace('-', '_')}")
+    )
 
     try:
         if args.command == "migrate":

@@ -104,6 +104,30 @@ class PreflightTest(unittest.TestCase):
         })
         self.assertEqual(directory_fingerprint(self.source), before)
 
+    def test_refuses_unselected_branches_and_other_refs_unless_explicit(self):
+        git(self.source, "branch", "feature")
+        self.assert_rejected(self.run_preflight("HEAD"), "found 2", "feature", "--all-branches")
+        branched = self.run_preflight("HEAD", None, "--all-branches")
+        self.assertEqual(branched.returncode, 0, branched.stderr)
+        git(self.source, "branch", "-d", "feature")
+
+        git(self.source, "update-ref", "refs/remotes/origin/main", self.commits[-1])
+        self.assert_rejected(self.run_preflight("HEAD"), "refs/remotes/origin/main", "--exclude-other-refs")
+        remote = self.run_preflight("HEAD", None, "--exclude-other-refs")
+        self.assertEqual(remote.returncode, 0, remote.stderr)
+        self.assertEqual(json.loads(remote.stdout)["excluded_refs"], {"refs/remotes/origin/main": self.commits[-1]})
+
+        (self.source / "stash.txt").write_bytes(b"stashed\n")
+        git(self.source, "stash", "push", "--quiet", "--include-untracked", "--message=wip", identity=IDENTITY)
+        stash = git(self.source, "rev-parse", "refs/stash").decode("ascii").strip()
+        self.assert_rejected(self.run_preflight("HEAD"), "refs outside local branches", "--exclude-other-refs")
+        recorded = self.run_preflight("HEAD", None, "--exclude-other-refs")
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.assertEqual(json.loads(recorded.stdout)["excluded_refs"]["refs/stash"], stash)
+
+        git(self.source, "replace", self.commits[-1], self.commits[0])
+        self.assert_rejected(self.run_preflight("HEAD", None, "--exclude-other-refs"), "replace refs", "refs/replace/")
+
     def test_refuses_signed_commits_unless_explicitly_excluded(self):
         signed = sign_commit(self.source, self.commits[1], *PGP_SIGNATURE)
         middle = self.commit_tree("Unsigned child", self.tree, signed)

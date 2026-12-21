@@ -277,6 +277,28 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: gi
         self.assertEqual(tampered.returncode, 1, tampered.stdout + tampered.stderr)
         self.assertIn("Mapping differs from independently discovered history", json.loads(tampered.stdout)["errors"])
 
+    def test_records_explicitly_excluded_other_refs(self):
+        git(self.source, "update-ref", "refs/remotes/origin/main", commit_ids(self.source)[-1])
+        before = directory_fingerprint(self.source)
+        refused = self.command("migrate")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("--exclude-other-refs", refused.stderr)
+        self.assertFalse(self.output.exists())
+
+        migration = self.command("migrate", "--exclude-other-refs")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        excluded = {"refs/remotes/origin/main": commit_ids(self.source)[-1]}
+        self.assertEqual(json.loads(migration.stdout)["excluded_refs"], excluded)
+        report = self.command("verify", "--lore", LORE_CLI, "--exclude-other-refs")
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(json.loads(report.stdout)["excluded_refs"], 1)
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        git(self.source, "update-ref", "refs/pull/1/head", commit_ids(self.source)[0])
+        changed = self.command("verify", "--lore", LORE_CLI, "--exclude-other-refs")
+        self.assertEqual(changed.returncode, 1, changed.stdout + changed.stderr)
+        self.assertIn("Mapping differs from independently discovered history", json.loads(changed.stdout)["errors"])
+
     def test_resume_refuses_a_changed_set_of_excluded_tags(self):
         self.interrupt_after_flush(1)
         git(self.source, "tag", "late-tag")
