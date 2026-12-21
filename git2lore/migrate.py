@@ -10,7 +10,7 @@ from .graph import branch_plan, graph_mapping, linear_plan
 from .lfs import lfs_storage_root, provenance, read_local_object, stage_local_object
 from .preflight import PreflightError, read_git, resolve_tip
 from .recovery import output_lock, recover, saved_plan, write_json
-from .refs import excluded_refs, require_selected_branches
+from .refs import excluded_refs, record_detached_heads, require_selected_branches
 
 BUFFER_LIMIT = 8 * 1024 * 1024
 
@@ -83,6 +83,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     else:
         tip, commits, checked = inspect_source(source, selection, lfs_storage, exclude)
         plan = linear_plan(tip, commits)
+    record_detached_heads(source, plan.parents, excluded, exclude)
     require_sdk_version()
     pointers = checked.pointers
     signed = checked.signed

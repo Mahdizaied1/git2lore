@@ -105,7 +105,7 @@ def preflight(source: Path, selection: str, all_branches: bool = False, exclude=
     from .git_source import inspect_commits, inspect_source
     from .graph import branch_plan
     from .lfs import lfs_objects, provenance
-    from .refs import excluded_refs, require_selected_branches
+    from .refs import excluded_refs, record_detached_heads, require_selected_branches
 
     source = source.resolve()
     tip = resolve_tip(source, selection)
@@ -119,6 +119,7 @@ def preflight(source: Path, selection: str, all_branches: bool = False, exclude=
     else:
         tip, commits, checked = inspect_source(source, selection, lfs_storage, exclude)
         result = {"tip": tip, "commits": commits}
+    record_detached_heads(source, set(result["commits"]), excluded, exclude)
     if checked.pointers:
         result["lfs"] = provenance(checked.pointers)
     if excluded:

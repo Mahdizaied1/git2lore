@@ -131,3 +131,5 @@ Install the local wheel in a new environment and run the console command outside
 ## Replacing files and directories
 
 Read update_tree in [lore_writer.py](git2lore/lore_writer.py) and run test_resumes_and_verifies_file_directory_replacements. The writer identifies shared paths whose node type changed and sends the deletion before the replacement. Lore readback checks the directory and its nested file at the interrupted revision, then checks the executable that replaces it. The same tests explain why editing an existing file and replacing an entire node use different SDK calls.
+
+A detached checkout points straight to an object ID. It can hold work outside every local branch. Follow record_detached_heads in [refs.py](git2lore/refs.py) and run test_detects_unselected_detached_worktree_history. Compare git for-each-ref refs/heads with git worktree list --porcelain in a disposable fixture. Run test_preserves_criss_cross_merges_and_a_branch_alias to see two lines merge each other's earlier tips and a later merge preserve both results.

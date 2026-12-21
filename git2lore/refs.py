@@ -106,3 +106,26 @@ def require_selected_branches(source, all_branches):
             f"Linear mode migrates one local branch, but found {len(branches)} such as {branches[0]!r}. "
             "Pass --all-branches to migrate every local branch"
         )
+
+
+def record_detached_heads(source, commits, excluded, exclude):
+    """Account for detached worktree tips that the selected graph does not reach."""
+    heads = []
+    worktrees = read_git(source, "worktree", "list", "--porcelain", "-z")
+    for record in worktrees.split(b"\0\0"):
+        fields = record.split(b"\0")
+        if b"detached" not in fields:
+            continue
+        oid = next((field[5:] for field in fields if field.startswith(b"HEAD ")), b"")
+        if not OBJECT_ID.fullmatch(oid):
+            raise PreflightError("Git reported a detached worktree without a valid HEAD object ID")
+        commit = oid.decode("ascii")
+        if commit not in commits:
+            heads.append(commit)
+    if heads:
+        if "other-refs" not in exclude:
+            raise PreflightError(
+                f"Git worktree detached HEAD {heads[0]} is outside the selected history. "
+                "Include it in the selected history or pass --exclude-other-refs to record its omission"
+            )
+        excluded["detached HEAD"] = heads[0] if len(heads) == 1 else sorted(heads)

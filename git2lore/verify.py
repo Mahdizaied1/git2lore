@@ -12,7 +12,7 @@ from .graph import branch_plan, graph_mapping
 from .lfs import POINTER_LIMIT, parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
-from .refs import excluded_refs, require_selected_branches
+from .refs import excluded_refs, record_detached_heads, require_selected_branches
 
 ZERO_HASH = "0" * 64
 
@@ -250,6 +250,7 @@ def verify_committed_revisions(report, cli, repository, source, plan, hashes, by
 
 def verify_graph(source, selection, output, cli, excluded, exclude):
     plan = branch_plan(source, selection)
+    record_detached_heads(source, plan.parents, excluded, exclude)
     report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
     manifest_path = output / "mapping.json"
     if manifest_path.is_symlink() or manifest_path.is_junction():
@@ -296,6 +297,7 @@ def verify(source, selection, output, cli, all_branches=False, exclude=frozenset
     if all_branches:
         return verify_graph(source, selection, output, cli, excluded, exclude)
     commits = linear_history(source, tip)
+    record_detached_heads(source, set(commits), excluded, exclude)
     manifest_path = output / "mapping.json"
     if manifest_path.is_symlink() or manifest_path.is_junction():
         raise PreflightError(f"Refusing linked migration state: {manifest_path}")

@@ -364,6 +364,66 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: gi
         self.assertIn("differs from plan.json", result.stderr)
         self.assertEqual(directory_fingerprint(self.output), before)
 
+    def test_preserves_criss_cross_merges_and_a_branch_alias(self):
+        base = commit_ids(self.source)[-1]
+        a_tree = self.tree_with("cross.txt", b"left\n")
+        a = self.commit_from_tree("Left", a_tree, base)
+        b_tree = self.tree_with("cross.txt", b"right\n")
+        b = self.commit_from_tree("Right", b_tree, base)
+        a_merge = self.commit_from_tree("Left merges right", a_tree, a, b)
+        b_merge = self.commit_from_tree("Right merges left", b_tree, b, a)
+        final_tree = self.tree_with("cross.txt", b"resolved\n")
+        final = self.commit_from_tree("Merge criss-cross tips", final_tree, a_merge, b_merge)
+        branches = {"main": final, "right": b_merge, "right-alias": b_merge, "left-merge": a_merge}
+        for name, tip in branches.items():
+            git(self.source, "update-ref", f"refs/heads/{name}", tip)
+        before = directory_fingerprint(self.source)
+
+        migration = self.command("migrate", "--all-branches")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        mapping = json.loads(migration.stdout)
+        self.assertEqual({name: tip["git"] for name, tip in mapping["branches"].items()}, branches)
+        hashes = {item["git"]: item["lore"] for item in mapping["revisions"]}
+        for revision, parents in ((a_merge, (a, b)), (b_merge, (b, a)), (final, (a_merge, b_merge))):
+            events = self.lore("revision", "info", hashes[revision])
+            (info,) = [event["data"] for event in events if event["tagName"] == "revisionInfo"]
+            self.assertEqual(info["parent"], [hashes[parent] for parent in parents])
+        report = self.command("verify", "--lore", LORE_CLI, "--all-branches")
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(len(json.loads(report.stdout)["revisions"]), 8)
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+    def test_detects_unselected_detached_worktree_history(self):
+        tree = git(self.source, "rev-parse", "HEAD^{tree}").decode("ascii").strip()
+        detached = self.commit_from_tree("Detached local work", tree, "HEAD")
+        worktree = self.workspace / "other checkout"
+        git(self.source, "worktree", "add", "--detach", str(worktree), detached)
+        before = directory_fingerprint(self.source), directory_fingerprint(worktree)
+
+        for flags in ((), ("--all-branches",)):
+            rejected = self.command("migrate", *flags)
+            self.assertEqual(rejected.returncode, 1, rejected.stderr)
+            self.assertIn(f"detached HEAD {detached} is outside the selected history", rejected.stderr)
+            self.assertFalse(self.output.exists())
+
+        flags = ("--all-branches", "--exclude-other-refs")
+        result = self.command("migrate", *flags)
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout)["excluded_refs"], {"detached HEAD": detached})
+        report = self.command("verify", "--lore", LORE_CLI, *flags)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual((directory_fingerprint(self.source), directory_fingerprint(worktree)), before)
+
+        git(worktree, "checkout", "--detach", "HEAD^")
+        output_before = directory_fingerprint(self.output)
+        report = self.command("verify", "--lore", LORE_CLI, *flags)
+        self.assertEqual(report.returncode, 1, report.stdout + report.stderr)
+        self.assertIn("Mapping differs from independently discovered history", json.loads(report.stdout)["errors"])
+        resume = self.command("migrate", "--resume", "--lore", LORE_CLI, *flags)
+        self.assertEqual(resume.returncode, 1, resume.stderr)
+        self.assertIn("differs from plan.json", resume.stderr)
+        self.assertEqual(directory_fingerprint(self.output), output_before)
+
     def test_verifier_detects_wrong_metadata_bytes_and_mapping(self):
         migration = self.command("migrate")
         self.assertEqual(migration.returncode, 0, migration.stderr)
