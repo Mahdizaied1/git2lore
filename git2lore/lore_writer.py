@@ -243,12 +243,17 @@ def flush_store(settings, store):
     Lore.storage_flush(settings, LoreStorageFlushArgs(handle=store)).wait()
 
 
-def write_graph(repository, plan, snapshot, metadata, read_payload, progress=None):
+def write_graph(repository, plan, snapshot, metadata, read_payload, progress=None, *, resume=False):
     """Commit each Git snapshot against its exact first and optional second parent."""
     settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True, sync_data=True)
     try:
         if progress is None:
-            repository.mkdir(exist_ok=True)
+            try:
+                repository.mkdir()
+            except FileExistsError:
+                if (not resume or repository.is_symlink() or repository.is_junction()
+                        or not repository.is_dir() or any(repository.iterdir())):
+                    raise
             created, main = create_repository(settings)
             branch_ids = {"main": main.id}
             branch_tips = {"main": None}

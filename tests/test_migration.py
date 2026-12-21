@@ -648,6 +648,37 @@ migrate(Path(sys.argv[1]), "main", Path(sys.argv[2]))
         self.assertEqual(len(json.loads(report.stdout)["revisions"]), len(commit_ids(self.source)))
         self.assertEqual(directory_fingerprint(self.source), before)
 
+    def test_fresh_migration_refuses_lore_directory_created_during_setup(self):
+        script = """
+import sys
+from pathlib import Path
+from git2lore import lore_writer
+from git2lore.migrate import migrate
+from git2lore.preflight import PreflightError
+
+original = lore_writer.write_graph
+
+def create_external_directory(repository, *args, **kwargs):
+    repository.mkdir()
+    (repository / "unexpected").write_bytes(b"leave this directory alone")
+    return original(repository, *args, **kwargs)
+
+lore_writer.write_graph = create_external_directory
+try:
+    migrate(Path(sys.argv[1]), "main", Path(sys.argv[2]))
+except PreflightError as error:
+    print(error, file=sys.stderr)
+    raise SystemExit(1)
+"""
+        before = directory_fingerprint(self.source)
+        result = subprocess.run([sys.executable, "-B", "-c", script, str(self.source), str(self.output)],
+                                cwd=ROOT, capture_output=True, encoding="utf-8", timeout=90)
+        self.assertEqual(result.returncode, 1, result.stderr)
+        self.assertIn("Migration failed", result.stderr)
+        self.assertEqual(list((self.output / "lore").iterdir()), [self.output / "lore" / "unexpected"])
+        self.assertEqual((self.output / "lore" / "unexpected").read_bytes(), b"leave this directory alone")
+        self.assertEqual(directory_fingerprint(self.source), before)
+
     def test_resumes_abruptly_stopped_write_and_retains_checkpointed_revision(self):
         source_before = directory_fingerprint(self.source)
         self.interrupt_after_flush(1)

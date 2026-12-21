@@ -118,7 +118,8 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
                     return payload_for(source, blob.oid, checked, lfs_storage, staging)
 
                 hashes = write_graph(destination / "lore", plan, lambda commit: read_snapshot(source, commit),
-                                     lambda commit: read_metadata(source, commit, exclude), read_payload, progress)
+                                     lambda commit: read_metadata(source, commit, exclude), read_payload, progress,
+                                     resume=resume)
             if len(set(hashes.values())) != len(plan.parents):
                 raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
             mapping = migration_mapping(plan, hashes, all_branches, pointers, excluded, signed)
