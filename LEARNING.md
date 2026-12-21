@@ -127,3 +127,7 @@ The plan fixes the source commit order, branch selections, Lore build and LFS id
 Follow `payload_for()` for a blob above 8 MiB. The Git subprocess or LFS copy streams bytes into an isolated temporary file, then the Lore SDK stores that file. The verifier hashes a temporary Git blob file and the materialized Lore file independently. The many-entry fixture also exercises bounded argument groups for `lore file info`. Run `test_streams_large_git_and_lfs_payloads_with_many_paths` and trace the ordinary blob and resolved LFS paths. [Migration](git2lore/migrate.py) · [Native writer](git2lore/lore_writer.py) · [Verifier](git2lore/verify.py) · [Large fixture](tests/test_migration.py)
 
 Install the local wheel in a new environment and run the console command outside the checkout. This checks that production code uses the packaged adapters and avoids relying on the Phase 0 directory on the import path. [Release preparation](RELEASING.md)
+
+## Replacing files and directories
+
+Read update_tree in [lore_writer.py](git2lore/lore_writer.py) and run test_resumes_and_verifies_file_directory_replacements. The writer identifies shared paths whose node type changed and sends the deletion before the replacement. Lore readback checks the directory and its nested file at the interrupted revision, then checks the executable that replaces it. The same tests explain why editing an existing file and replacing an entire node use different SDK calls.

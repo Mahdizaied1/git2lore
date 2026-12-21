@@ -113,7 +113,9 @@ def file_mode(payload):
 
 def update_tree(settings, tree, store, repository_id, previous, current, read_payload):
     """Paths map to file payload identifiers, optionally carrying a mode, and None for directories."""
-    removed = previous.keys() - current.keys()
+    shared = previous.keys() & current.keys()
+    replaced = {path for path in shared if (previous[path] is None) != (current[path] is None)}
+    removed = (previous.keys() - current.keys()) | replaced
     deletes = [
         LoreRevisionTreeDeleteEntry(node_id=resolve_node(settings, tree, path.as_posix()))
         for path in sorted(removed)
@@ -122,7 +124,7 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
     if deletes:
         Lore.revision_tree_delete(settings, LoreRevisionTreeDeleteArgs(handle=tree, entries=deletes)).wait()
 
-    for path in sorted(current.keys() - previous.keys()):
+    for path in sorted((current.keys() - previous.keys()) | replaced):
         payload = current[path]
         parent = "" if path.parent == PurePosixPath(".") else path.parent.as_posix()
         node = LoreRevisionTreeAddEntry(
@@ -137,12 +139,10 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
         Lore.revision_tree_add(settings, LoreRevisionTreeAddArgs(handle=tree, entries=[node])).wait()
 
     edits = []
-    for path in sorted(previous.keys() & current.keys()):
+    for path in sorted(shared - replaced):
         payload = current[path]
         if previous[path] == payload:
             continue
-        if previous[path] is None or payload is None:
-            raise RuntimeError(f"Fixture path changed node type: {path}")
         size, address = store_blob(settings, store, repository_id, read_payload(payload))
         edits.append(LoreRevisionTreeModifyEntry(
             node_id=resolve_node(settings, tree, path.as_posix()), mode=file_mode(payload), size=size,

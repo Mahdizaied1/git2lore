@@ -138,6 +138,29 @@ migrate(Path(sys.argv[1]), 'main', Path(sys.argv[2]), all_branches=sys.argv[4] =
         self.assertIn("Output already exists", retry.stderr)
         self.assertEqual(directory_fingerprint(self.output), lore_before)
 
+    def test_resumes_and_verifies_file_directory_replacements(self):
+        path = self.source / "stable.txt"
+        path.unlink()
+        (path / "nested").mkdir(parents=True)
+        (path / "nested" / "data").write_bytes(b"\x00nested\n")
+        self.commit("Replace a file with a populated directory")
+        (path / "nested" / "data").unlink()
+        (path / "nested").rmdir()
+        path.rmdir()
+        path.write_bytes(b"regular again\n")
+        self.set_executable(path.name)
+        self.commit("Replace the directory with an executable file")
+        before = directory_fingerprint(self.source)
+        self.interrupt_after_flush(4)
+
+        migration = self.command("migrate", "--resume", "--lore", LORE_CLI)
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        self.assertEqual([item["git"] for item in json.loads(migration.stdout)["revisions"]], commit_ids(self.source))
+        report = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(json.loads(report.stdout)["errors"], [])
+        self.assertEqual(directory_fingerprint(self.source), before)
+
     def add_executable_history(self):
         (self.source / "tool.sh").write_bytes(b"#!/bin/sh\necho tool\n")
         self.set_executable("tool.sh")

@@ -116,7 +116,7 @@ class PreflightAdversarialTest(AdversarialAuditTestBase):
         self.assertEqual(bad_root.returncode, 1)
         self.assertIn("one common Git root", bad_root.stderr)
 
-    def test_preflight_rejects_symlink_submodule_and_file_to_dir_transition(self):
+    def test_preflight_rejects_symlinks_and_submodules(self):
         base = commit_ids(self.source)[-1]
         blob = git(self.source, "rev-parse", "HEAD:stable.txt").strip()
 
@@ -133,15 +133,6 @@ class PreflightAdversarialTest(AdversarialAuditTestBase):
         res_sub = self.run_cli("preflight", tip=sub)
         self.assertEqual(res_sub.returncode, 1)
         self.assertIn("160000 commit", res_sub.stderr)
-
-        (self.source / "stable.txt").unlink()
-        (self.source / "stable.txt").mkdir()
-        (self.source / "stable.txt" / "nested.txt").write_bytes(b"nested\n")
-        commit(self.source, ("A", "a@e.invalid"), ("B", "b@e.invalid"),
-               "2024-05-01T00:00:00Z", "2024-05-01T00:00:00Z", "File to directory\n")
-        res_dir = self.run_cli("preflight")
-        self.assertEqual(res_dir.returncode, 1)
-        self.assertIn("between a directory and a file", res_dir.stderr)
 
 
 @unittest.skipUnless(LORE_CLI and SDK_AVAILABLE, "Requires pinned Lore SDK and GIT2LORE_LORE_CLI")

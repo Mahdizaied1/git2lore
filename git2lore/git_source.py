@@ -99,10 +99,7 @@ def portable_paths(snapshot, commit):
     return paths
 
 
-def validate_transition(commit, previous, current, previous_paths, paths):
-    for path in previous.keys() & current.keys():
-        if (previous[path] is None) != (current[path] is None):
-            raise PreflightError(f"Commit {commit} changes {path} between a directory and a file")
+def validate_transition(commit, previous_paths, paths):
     for key in previous_paths.keys() & paths.keys():
         if previous_paths[key] != paths[key]:
             raise PreflightError(f"Commit {commit} changes only the case or normalization of {paths[key]}")
@@ -164,21 +161,19 @@ def validate_blobs(source, commit, current, checked, lfs_storage):
 
 def inspect_commits(source, commits, lfs_storage, exclude=frozenset()):
     checked = CheckedBlobs({}, {})
-    previous = {}
     previous_paths = {}
     previous_commit = None
     for commit, parents in commits.items():
         parent = parents[0] if parents else None
         if parent != previous_commit:
-            previous = read_snapshot(source, parent) if parent else {}
-            previous_paths = portable_paths(previous, parent)
+            previous_paths = portable_paths(read_snapshot(source, parent), parent) if parent else {}
         current = read_snapshot(source, commit)
         paths = portable_paths(current, commit)
-        validate_transition(commit, previous, current, previous_paths, paths)
+        validate_transition(commit, previous_paths, paths)
         if parse_commit(source, commit, exclude)[1]:
             checked.signed.append(commit)
         validate_blobs(source, commit, current, checked, lfs_storage)
-        previous, previous_paths = current, paths
+        previous_paths = paths
         previous_commit = commit
     return checked
 

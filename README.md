@@ -35,7 +35,7 @@ To continue an interrupted migration, rerun `migrate` with the same options plus
 | Linear history ending at `--tip` | Migrated to Lore branch `main` |
 | `--all-branches`: every local branch tip and its ancestors | Migrated with original branch names, shared-tip aliases and exact two-parent merge order. Merged lines whose branch was deleted get internal `git2lore-<commit>` branches |
 | Regular files (`100644`) and executable files (`100755`) | Migrated with Lore modes `0o644` and `0o755`, including mode-only changes. Windows has no executable bit, so a Windows checkout of the Lore repository does not mark the files executable, but the mode is still stored |
-| Directories, empty files, binary contents | Migrated byte for byte |
+| Directories, empty files, binary contents | Migrated byte for byte, including a file replaced by a directory or the reverse |
 | Commit message, author, committer, both dates and UTC offsets, original commit ID | Lore `message`, `created-by`, `committed-by` and timestamp (committer time in milliseconds), plus `git-commit`, `git-author` and `git-committer` metadata holding the raw headers |
 | Git LFS v1 pointers whose payload is in the local LFS cache (including `lfs.storage`) | The payload is migrated after size and SHA-256 checks. The pointer is recorded in `mapping.json`. git2lore never fetches from the network |
 
@@ -47,7 +47,7 @@ git2lore checks the whole selected history before it creates any output, and sto
 - Commits with headers other than `tree`, `parent`, `author` and `committer`, such as `encoding` and `mergetag`. Signed commits are refused unless excluded, as described below.
 - Merges in linear mode, octopus merges (three or more parents), and in `--all-branches` mode, more than one root commit.
 - Shallow clones, `info/grafts` and `refs/replace/*`.
-- Non-UTF-8 paths or metadata, names that are invalid or reserved on Windows, `.git` or `.lore` path components, case-insensitive path collisions, case-only renames and paths that change between file and directory.
+- Non-UTF-8 paths or metadata, names that are invalid or reserved on Windows, `.git` or `.lore` path components, case-insensitive path collisions and renames that change only case or Unicode normalization.
 - Missing or corrupt LFS payloads and LFS pointer extensions.
 - **Git tags (`refs/tags/*`) and Git notes (`refs/notes/*`).** Lore `0.16.0` has no tag or notes concept, so they cannot be migrated. git2lore refuses a repository that has any, unless you pass `--exclude-tags` and/or `--exclude-notes`. With those options, every excluded ref name and the object it pointed to are recorded under `excluded_refs` in the preflight output, `plan.json` and `mapping.json`. `verify` checks that the record still matches the source. Commit messages never include note text.
 - **Signed commits (`gpgsig` and `gpgsig-sha256` headers),** including the merge commits GitHub creates from its web interface. A Git signature covers the exact Git commit object, which Lore does not reproduce, so it cannot be carried over meaningfully. git2lore refuses signed commits unless you pass `--exclude-signatures`. The signed commits are then migrated without their signatures and listed under `excluded_signatures` in the preflight output, `plan.json` and `mapping.json`. Each Lore revision still holds the original commit ID in `git-commit`, so the signature can be checked in the Git repository. `verify` independently finds the signed commits again and checks the list.
