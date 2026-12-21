@@ -1,17 +1,41 @@
 """Account for Git refs that the selected Lore history cannot represent."""
 
+import os
+import re
+from pathlib import Path
+
 from .preflight import PreflightError, read_git
 
 EXCLUDABLE_REFS = {"tags": "refs/tags/", "notes": "refs/notes/"}
 # Root refs are not listed by `git for-each-ref` on Git 2.43/2.44.
 ROOT_REFS = (
-    "ORIG_HEAD", "FETCH_HEAD", "MERGE_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD",
-    "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE",
+    "ORIG_HEAD", "CHERRY_PICK_HEAD", "REVERT_HEAD", "REBASE_HEAD", "BISECT_HEAD", "AUTO_MERGE",
 )
+MULTI_TARGET_REFS = ("FETCH_HEAD", "MERGE_HEAD")
+OBJECT_ID = re.compile(rb"[0-9a-f]{40}(?:[0-9a-f]{24})?")
+
+
+def read_pseudoref_targets(source, name):
+    """Read each entry in a Git-managed multi-target root file in order."""
+    raw_path = read_git(source, "rev-parse", "--path-format=absolute", "--git-path", name)
+    path = Path(os.fsdecode(raw_path.rstrip(b"\r\n")))
+    try:
+        entries = path.read_bytes().splitlines()
+    except FileNotFoundError:
+        return []
+
+    targets = []
+    for index, entry in enumerate(entries, start=1):
+        # FETCH_HEAD also contains a merge flag and a source description.
+        oid = entry.split(b"\t", 1)[0] if name == "FETCH_HEAD" else entry
+        if not OBJECT_ID.fullmatch(oid):
+            raise PreflightError(f"Invalid Git {name} entry {index}. Expected an object ID")
+        targets.append(oid.decode("ascii"))
+    return targets
 
 
 def read_refs(source):
-    """Return every named ref and its direct target, including stash and remote-tracking refs."""
+    """Return ref targets as strings or, for multi-target pseudorefs, lists."""
     raw = read_git(source, "for-each-ref", "--format=%(refname)%00%(objectname)")
     found = {}
     for line in raw.splitlines():
@@ -21,9 +45,15 @@ def read_refs(source):
         except UnicodeDecodeError as error:
             raise PreflightError(f"Git ref name is outside UTF-8: {name!r}") from error
     for name in ROOT_REFS:
-        oid = read_git(source, "rev-parse", "--verify", "--quiet", name, allow_missing=True).decode("ascii").strip()
-        if oid:
-            found[name] = oid.splitlines()[0]
+        # An exact lookup avoids resolving e.g. refs/heads/ORIG_HEAD as the root ref.
+        if read_git(source, "show-ref", "--exists", name, missing_status=2) is not None:
+            # Git 2.43 accepts root refs in --exists, but not in show-ref --verify.
+            oid = read_git(source, "rev-parse", "--verify", "--end-of-options", name)
+            found[name] = oid.decode("ascii").strip()
+    for name in MULTI_TARGET_REFS:
+        targets = read_pseudoref_targets(source, name)
+        if targets:
+            found[name] = targets if len(targets) > 1 else targets[0]
     return found
 
 

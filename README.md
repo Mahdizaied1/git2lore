@@ -6,7 +6,7 @@ This is an experimental alpha (`0.1.0a1`). It is pinned to Lore `0.16.0` and has
 
 ## Requirements
 
-- Python 3.12 or newer, and Git on `PATH`.
+- Python 3.12 or newer and Git 2.43 or newer on `PATH`.
 - For `migrate`: the Lore Python SDK `lore-vcs==0.16.0`, installed by the `lore` extra. Its Linux wheels need glibc 2.39 or newer.
 - For `verify` and `migrate --resume`: the standalone Lore CLI, build `0.16.0+3224`, from the [Lore v0.16.0 release](https://github.com/EpicGames/lore/releases/tag/v0.16.0). From a source checkout or sdist, `python scripts/fetch_lore.py --output <new-path>` downloads it and checks its pinned SHA-256.
 
@@ -51,7 +51,7 @@ git2lore checks the whole selected history before it creates any output, and sto
 - Missing or corrupt LFS payloads and LFS pointer extensions.
 - **Git tags (`refs/tags/*`) and Git notes (`refs/notes/*`).** Lore `0.16.0` has no tag or notes concept, so they cannot be migrated. git2lore refuses a repository that has any, unless you pass `--exclude-tags` and/or `--exclude-notes`. With those options, every excluded ref name and the object it pointed to are recorded under `excluded_refs` in the preflight output, `plan.json` and `mapping.json`. `verify` checks that the record still matches the source. Commit messages never include note text.
 - **Signed commits (`gpgsig` and `gpgsig-sha256` headers),** including the merge commits GitHub creates from its web interface. A Git signature covers the exact Git commit object, which Lore does not reproduce, so it cannot be carried over meaningfully. git2lore refuses signed commits unless you pass `--exclude-signatures`. The signed commits are then migrated without their signatures and listed under `excluded_signatures` in the preflight output, `plan.json` and `mapping.json`. Each Lore revision still holds the original commit ID in `git-commit`, so the signature can be checked in the Git repository. `verify` independently finds the signed commits again and checks the list.
-- **Other refs,** including remote-tracking branches (`refs/remotes/*`), the stash (`refs/stash`), `refs/pull/*`, and root refs such as `ORIG_HEAD` and `FETCH_HEAD`. These are refused unless you pass `--exclude-other-refs`. With that option, every such ref name and its target are recorded under `excluded_refs` together with any excluded tags and notes. `verify` checks that the record still matches the source.
+- **Other refs,** including remote-tracking branches (`refs/remotes/*`), the stash (`refs/stash`), `refs/pull/*`, and root refs such as `ORIG_HEAD` and `FETCH_HEAD`. These are refused unless you pass `--exclude-other-refs`. With that option, the ref names and target IDs are recorded under `excluded_refs` together with any excluded tags and notes. A single target is a string. Multiple `FETCH_HEAD` or `MERGE_HEAD` targets are stored as an ordered list. `verify` and `--resume` check that the record still matches the source.
 
 Not migrated, and not treated as history: reflogs, hooks, configuration, the index and uncommitted working-tree changes. git2lore reads committed Git objects only.
 

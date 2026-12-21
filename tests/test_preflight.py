@@ -128,6 +128,34 @@ class PreflightTest(unittest.TestCase):
         git(self.source, "replace", self.commits[-1], self.commits[0])
         self.assert_rejected(self.run_preflight("HEAD", None, "--exclude-other-refs"), "replace refs", "refs/replace/")
 
+    def test_distinguishes_orig_head_branch_from_root_ref(self):
+        git(self.source, "branch", "-m", "ORIG_HEAD")
+        result = self.run_preflight("HEAD")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertNotIn("excluded_refs", json.loads(result.stdout))
+
+        git(self.source, "update-ref", "ORIG_HEAD", self.commits[0])
+        self.assert_rejected(self.run_preflight("HEAD"), "ORIG_HEAD", "--exclude-other-refs")
+        recorded = self.run_preflight("HEAD", None, "--exclude-other-refs")
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.assertEqual(json.loads(recorded.stdout)["excluded_refs"], {"ORIG_HEAD": self.commits[0]})
+
+    def test_records_all_merge_head_targets_and_refuses_malformed_entries(self):
+        merge_head = self.source / ".git" / "MERGE_HEAD"
+        targets = self.commits[:2]
+        merge_head.write_bytes(("\n".join(targets) + "\n").encode("ascii"))
+        before = directory_fingerprint(self.source)
+        self.assert_rejected(self.run_preflight("HEAD"), "MERGE_HEAD", "--exclude-other-refs")
+        recorded = self.run_preflight("HEAD", None, "--exclude-other-refs")
+        self.assertEqual(recorded.returncode, 0, recorded.stderr)
+        self.assertEqual(json.loads(recorded.stdout)["excluded_refs"], {"MERGE_HEAD": targets})
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        with merge_head.open("ab") as handle:
+            handle.write(b"invalid\n")
+        malformed = self.run_preflight("HEAD", None, "--exclude-other-refs")
+        self.assert_rejected(malformed, "Invalid Git MERGE_HEAD entry 3")
+
     def test_refuses_signed_commits_unless_explicitly_excluded(self):
         signed = sign_commit(self.source, self.commits[1], *PGP_SIGNATURE)
         middle = self.commit_tree("Unsigned child", self.tree, signed)

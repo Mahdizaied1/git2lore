@@ -299,6 +299,39 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: gi
         self.assertEqual(changed.returncode, 1, changed.stdout + changed.stderr)
         self.assertIn("Mapping differs from independently discovered history", json.loads(changed.stdout)["errors"])
 
+    def test_records_and_checks_secondary_fetch_head_target(self):
+        commits = commit_ids(self.source)
+        publisher = self.workspace / "publisher"
+        create_git_fixture(publisher)
+        git(publisher, "branch", "first", commits[0])
+        git(publisher, "branch", "second", commits[1])
+        git(self.source, "fetch", "--quiet", str(publisher), "refs/heads/first", "refs/heads/second")
+        fetch_head = self.source / ".git" / "FETCH_HEAD"
+        lines = fetch_head.read_bytes().splitlines(keepends=True)
+        self.assertEqual([line.split(b"\t", 1)[0].decode("ascii") for line in lines], commits[:2])
+        source_before = directory_fingerprint(self.source)
+
+        migration = self.command("migrate", "--exclude-other-refs")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        excluded = {"FETCH_HEAD": commits[:2]}
+        self.assertEqual(json.loads(migration.stdout)["excluded_refs"], excluded)
+        plan = json.loads((self.output / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["excluded_refs"], excluded)
+        report = self.command("verify", "--lore", LORE_CLI, "--exclude-other-refs")
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(directory_fingerprint(self.source), source_before)
+
+        lines[1] = commits[2].encode("ascii") + b"\t" + lines[1].split(b"\t", 1)[1]
+        fetch_head.write_bytes(b"".join(lines))
+        output_before = directory_fingerprint(self.output)
+        report = self.command("verify", "--lore", LORE_CLI, "--exclude-other-refs")
+        self.assertEqual(report.returncode, 1, report.stdout + report.stderr)
+        self.assertIn("Mapping differs from independently discovered history", json.loads(report.stdout)["errors"])
+        resume = self.command("migrate", "--resume", "--lore", LORE_CLI, "--exclude-other-refs")
+        self.assertEqual(resume.returncode, 1, resume.stderr)
+        self.assertIn("differs from plan.json", resume.stderr)
+        self.assertEqual(directory_fingerprint(self.output), output_before)
+
     def test_resume_refuses_a_changed_set_of_excluded_tags(self):
         self.interrupt_after_flush(1)
         git(self.source, "tag", "late-tag")

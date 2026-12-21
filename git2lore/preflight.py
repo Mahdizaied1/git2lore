@@ -18,7 +18,7 @@ class GitBlob(NamedTuple):
     mode: int
 
 
-def read_git(source, *args, payload=None, allow_missing=False, stdout=subprocess.PIPE):
+def read_git(source, *args, payload=None, missing_status=None, stdout=subprocess.PIPE):
     # Avoid repo overrides from the invoking shell and prohibit fetching missing objects.
     environment = {key: value for key, value in os.environ.items() if not key.upper().startswith("GIT_")}
     environment.update(GIT_OPTIONAL_LOCKS="0", GIT_NO_LAZY_FETCH="1", GIT_ALLOW_PROTOCOL="")
@@ -32,8 +32,8 @@ def read_git(source, *args, payload=None, allow_missing=False, stdout=subprocess
         raise PreflightError(f"Git {operation} timed out") from error
     except OSError as error:
         raise PreflightError(f"Could not run Git {operation}: {error}") from error
-    if allow_missing and result.returncode == 1 and not result.stderr:
-        return b""
+    if result.returncode == missing_status:
+        return None
     if result.returncode:
         detail = result.stderr.decode("utf-8", errors="replace").strip()
         raise PreflightError(f"Git {operation} failed (exit {result.returncode}): {detail}")

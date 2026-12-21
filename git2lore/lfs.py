@@ -31,7 +31,7 @@ def parse_pointer(blob):
 
 def lfs_storage_root(source):
     common = read_git(source, "rev-parse", "--path-format=absolute", "--git-common-dir")
-    storage = read_git(source, "config", "--path", "--get", "lfs.storage", allow_missing=True)
+    storage = read_git(source, "config", "--path", "--get", "lfs.storage", missing_status=1) or b""
     base = Path(os.fsdecode(common.rstrip(b"\r\n")))
     return (base / Path(os.fsdecode(storage.rstrip(b"\r\n") or b"lfs"))).resolve()
 
