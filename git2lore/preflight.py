@@ -27,9 +27,11 @@ def read_git(source, *args, payload=None, missing_status=None, stdout=subprocess
     command = ["git", "--no-replace-objects", "-C", str(source), *args]
     operation = " ".join(args)
     try:
+        stdin_kwargs = {"input": payload} if payload is not None else {"stdin": subprocess.DEVNULL}
         result = subprocess.run(
-            command, input=payload, stdout=stdout, stderr=subprocess.PIPE,
+            command, stdout=stdout, stderr=subprocess.PIPE,
             env=environment, timeout=command_timeout.get(),
+            **stdin_kwargs,
         )
     except FileNotFoundError as error:
         raise PreflightError("Git was not found on PATH") from error

@@ -13,6 +13,7 @@ from .lore_cli import require_cli_version
 from .preflight import PreflightError, read_git, resolve_tip
 from .recovery import output_lock, recover, saved_plan, write_json
 from .refs import excluded_refs, record_detached_heads, require_selected_branches
+from .sidecar import ARCHIVE_DIR, archive_summary, verify_excluded_archive, write_excluded_archive
 
 BUFFER_LIMIT = 8 * 1024 * 1024
 PREFETCH_BATCH_BYTES = 16 * 1024 * 1024
@@ -38,7 +39,8 @@ def new_destination(source, destination, resume=False):
     return destination
 
 
-def migration_mapping(plan, hashes, all_branches, pointers, excluded, signed, remote_url=None):
+def migration_mapping(plan, hashes, all_branches, pointers, excluded, signed,
+                      remote_url=None, archive_info=None):
     if all_branches:
         mapping = graph_mapping(plan, hashes)
     else:
@@ -54,22 +56,27 @@ def migration_mapping(plan, hashes, all_branches, pointers, excluded, signed, re
         mapping["excluded_signatures"] = signed
     if remote_url is not None:
         mapping["remote_url"] = remote_url
+    if archive_info is not None:
+        mapping["excluded_archive"] = archive_info
     return mapping
 
 
-def _recovery_hint(source, selection, destination, all_branches, exclude, remote_url):
+def _recovery_hint(source, selection, destination, all_branches, exclude, remote_url, archive_excluded=False):
     parts = ["git2lore migrate", f"--source {source}", f"--tip {selection}", f"--output {destination}", "--resume", "--lore <lore-cli>"]
     if all_branches:
         parts.append("--all-branches")
     for kind in sorted(exclude):
         parts.append(f"--exclude-{kind}")
+    if archive_excluded:
+        parts.append("--archive-excluded")
     if remote_url is not None:
         parts.append(f"--remote-url {remote_url}")
     return " ".join(parts)
 
 
 def migrate(source, selection, destination, all_branches=False, resume=False, cli=None,
-            exclude=frozenset(), remote_url=None, remote_auth=None, on_progress=None):
+            exclude=frozenset(), remote_url=None, remote_auth=None, on_progress=None,
+            remote_retries=3, remote_retry_delay=1.0, archive_excluded=False):
     from .remote import (
         expected_branch_tips,
         inspect_remote_branches,
@@ -88,6 +95,10 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     except ImportError as error:
         raise PreflightError("Migration requires the lore-vcs 0.16.0 Python SDK") from error
 
+    def report_retry(attempt, max_attempts, reason):
+        if on_progress is not None:
+            on_progress("retry", attempt, max_attempts, detail=f"attempt {attempt}/{max_attempts} ({reason})")
+
     source = source.resolve()
     destination = new_destination(source, destination, resume)
     server_url = normalized_remote = None
@@ -99,7 +110,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     if resume and cli is None:
         raise PreflightError("Resume requires --lore with the pinned standalone Lore CLI")
     if resume:
-        for name in ("plan.json", "mapping.json", ".git2lore.lock", "lore", "lore/.lore"):
+        for name in ("plan.json", "mapping.json", ".git2lore.lock", "lore", "lore/.lore", ARCHIVE_DIR):
             path = destination / name
             if path.is_symlink() or path.is_junction():
                 raise PreflightError(f"Refusing linked migration state: {path}")
@@ -135,7 +146,10 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
         )
 
     if normalized_remote is not None and not resume:
-        require_fresh_remote(cli.resolve(), normalized_remote, auth=remote_auth)
+        require_fresh_remote(
+            cli.resolve(), normalized_remote, auth=remote_auth,
+            retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+        )
 
     if not resume:
         destination.mkdir()
@@ -143,27 +157,43 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     manifest = destination / "mapping.json"
     expected_tips = expected_branch_tips(plan)
     with output_lock(destination):
-        record = saved_plan(plan, all_branches, pointers, excluded, signed, remote_url=normalized_remote)
+        record = saved_plan(
+            plan, all_branches, pointers, excluded, signed,
+            remote_url=normalized_remote, archive_excluded=archive_excluded,
+        )
         progress = None
         if resume:
             if json.loads(checkpoint.read_text(encoding="utf-8")) != record:
                 raise PreflightError("The selected Git history or migration mode differs from plan.json")
             progress = recover(source, destination, cli.resolve(), plan, remote_url=normalized_remote)
             if progress is None and normalized_remote is not None:
-                require_fresh_remote(cli.resolve(), normalized_remote, auth=remote_auth)
+                require_fresh_remote(
+                    cli.resolve(), normalized_remote, auth=remote_auth,
+                    retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+                )
             if manifest.exists():
                 if progress is None or progress.hashes.keys() != plan.parents.keys():
                     raise PreflightError("A completed mapping exists but the Lore store is incomplete")
-                mapping = migration_mapping(plan, progress.hashes, all_branches, pointers, excluded, signed,
-                                            remote_url=normalized_remote)
+                archive_info = archive_summary(destination) if archive_excluded else None
+                mapping = migration_mapping(
+                    plan, progress.hashes, all_branches, pointers, excluded, signed,
+                    remote_url=normalized_remote, archive_info=archive_info,
+                )
                 if json.loads(manifest.read_text(encoding="utf-8")) != mapping:
                     raise PreflightError("Completed mapping.json differs from verified Lore history")
                 if progress.branches.keys() != expected_tips.keys():
                     raise PreflightError("A completed mapping exists but some Lore branches are missing")
+                if archive_info is not None:
+                    archive_errors = verify_excluded_archive(source, destination, excluded, signed, archive_info)
+                    if archive_errors:
+                        raise PreflightError(f"Completed excluded archive failed verification: {archive_errors}")
                 if normalized_remote is not None:
                     with TemporaryDirectory(prefix="git2lore-remote-check-") as temp_check:
                         copy_lore_store(destination / "lore", Path(temp_check))
-                        remote_branches = inspect_remote_branches(cli.resolve(), Path(temp_check), auth=remote_auth)
+                        remote_branches = inspect_remote_branches(
+                            cli.resolve(), Path(temp_check), auth=remote_auth,
+                            retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+                        )
                         already = validate_remote_for_push(remote_branches, expected_tips, progress.hashes)
                         if already != expected_tips.keys():
                             raise PreflightError("Completed mapping exists but some remote Lore branches are incomplete")
@@ -188,10 +218,13 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
                 def verify_before_push(_hashes):
                     verify_local_store(source, destination / "lore", cli.resolve(), plan, excluded, exclude, on_progress=on_progress)
 
-                def remote_publish_plan(hashes):
+                def remote_publish_plan(hashes, active_auth=remote_auth):
                     with TemporaryDirectory(prefix="git2lore-remote-plan-") as temp_plan:
                         copy_lore_store(destination / "lore", Path(temp_plan))
-                        remote_branches = inspect_remote_branches(cli.resolve(), Path(temp_plan), auth=remote_auth)
+                        remote_branches = inspect_remote_branches(
+                            cli.resolve(), Path(temp_plan), auth=active_auth,
+                            retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+                        )
                         return validate_remote_for_push(remote_branches, expected_tips, hashes)
 
                 hashes = write_graph(
@@ -203,19 +236,38 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
                     verify_before_push=verify_before_push if normalized_remote is not None else None,
                     remote_publish_plan=remote_publish_plan if normalized_remote is not None else None,
                     on_progress=on_progress,
+                    remote_retries=remote_retries,
+                    remote_retry_delay=remote_retry_delay,
                 )
             if len(set(hashes.values())) != len(plan.parents):
                 raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
             if normalized_remote is not None:
                 with TemporaryDirectory(prefix="git2lore-remote-confirm-") as temp_confirm:
                     copy_lore_store(destination / "lore", Path(temp_confirm))
-                    wait_for_remote_branches(cli.resolve(), Path(temp_confirm), expected_tips, hashes, auth=remote_auth)
-            mapping = migration_mapping(plan, hashes, all_branches, pointers, excluded, signed,
-                                        remote_url=normalized_remote)
+                    wait_for_remote_branches(
+                        cli.resolve(), Path(temp_confirm), expected_tips, hashes, auth=remote_auth,
+                        retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+                    )
+            archive_info = None
+            if archive_excluded and (excluded or signed):
+                archive_path = destination / ARCHIVE_DIR
+                if archive_path.exists():
+                    archive_info = archive_summary(destination)
+                    archive_errors = verify_excluded_archive(source, destination, excluded, signed, archive_info)
+                    if archive_errors:
+                        raise PreflightError(f"Existing excluded archive failed verification: {archive_errors}")
+                else:
+                    archive_info = write_excluded_archive(source, destination, excluded, signed)
+                if on_progress is not None and archive_info is not None:
+                    on_progress("archive", 1, 1, detail="wrote lossless non-native excluded-archive/")
+            mapping = migration_mapping(
+                plan, hashes, all_branches, pointers, excluded, signed,
+                remote_url=normalized_remote, archive_info=archive_info,
+            )
             write_json(manifest, mapping)
         except (LoreError, RuntimeError, OSError, PreflightError) as error:
             detail = redact_secrets(str(error), remote_auth)
-            hint = _recovery_hint(source, selection, destination, all_branches, exclude, normalized_remote)
+            hint = _recovery_hint(source, selection, destination, all_branches, exclude, normalized_remote, archive_excluded)
             raise PreflightError(
                 f"Migration failed. Incomplete output remains at {destination}\n"
                 f"{detail}\n"

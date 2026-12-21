@@ -11,7 +11,7 @@ from . import __version__
 from .migrate import migrate
 from .preflight import PreflightError, preflight
 from .process import DEFAULT_TIMEOUT, with_command_timeout
-from .remote import redact_secrets, resolve_remote_auth
+from .remote import DEFAULT_REMOTE_RETRIES, DEFAULT_REMOTE_RETRY_DELAY, redact_secrets, resolve_remote_auth
 from .verify import verify
 
 
@@ -23,6 +23,26 @@ def positive_seconds(value):
     if seconds < 1:
         raise argparse.ArgumentTypeError("enter a positive whole number of seconds")
     return seconds
+
+
+def non_negative_int(value):
+    try:
+        parsed = int(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("enter a non-negative whole number") from error
+    if parsed < 0:
+        raise argparse.ArgumentTypeError("enter a non-negative whole number")
+    return parsed
+
+
+def positive_float(value):
+    try:
+        parsed = float(value)
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("enter a positive number of seconds") from error
+    if parsed <= 0:
+        raise argparse.ArgumentTypeError("enter a positive number of seconds")
+    return parsed
 
 
 class _ProgressReporter:
@@ -76,6 +96,20 @@ def _add_remote_options(parser):
         type=Path,
         help="Read an identity token from a file instead of LORE_IDENTITY_TOKEN (tokens are never passed on argv)",
     )
+    parser.add_argument(
+        "--remote-retries",
+        type=non_negative_int,
+        default=DEFAULT_REMOTE_RETRIES,
+        metavar="N",
+        help="Maximum retries on transient remote transport errors or rotated token files (default: %(default)s)",
+    )
+    parser.add_argument(
+        "--remote-retry-delay",
+        type=positive_float,
+        default=DEFAULT_REMOTE_RETRY_DELAY,
+        metavar="SECONDS",
+        help="Initial exponential backoff delay between remote retries (default: %(default)s)",
+    )
 
 
 def main():
@@ -85,8 +119,8 @@ def main():
         epilog=(
             "Examples:\n"
             "  git2lore preflight --source ./repo --tip main\n"
-            "  git2lore migrate   --source ./repo --tip main --output ./out\n"
-            "  git2lore verify    --source ./repo --tip main --output ./out --lore /path/to/lore\n"
+            "  git2lore migrate   --source ./repo --tip main --output ./out --archive-excluded --exclude-tags\n"
+            "  git2lore verify    --source ./repo --tip main --output ./out --lore /path/to/lore --exclude-tags\n"
             "  git2lore migrate   --source ./repo --tip main --output ./out --all-branches --resume --lore /path/to/lore\n"
             "  git2lore migrate   --source ./repo --tip main --output ./out --lore /path/to/lore \\\n"
             "                     --remote-url grpcs://host:port/repo --ca-cert ./ca.pem --access-token-file ./tok\n"
@@ -115,9 +149,17 @@ def main():
     writer.add_argument("--output", type=Path, required=True, help="New migration output directory")
     writer.add_argument("--resume", action="store_true", help="Verify and resume an existing migration")
     writer.add_argument("--lore", type=Path, help="Path to the standalone Lore CLI when resuming or using --remote-url")
+    writer.add_argument(
+        "--archive-excluded", action="store_true",
+        help="Write a separate lossless non-native Git archival sidecar (excluded-archive/) for excluded refs and signed commits",
+    )
     _add_remote_options(writer)
     reader.add_argument("--output", type=Path, required=True, help="Directory produced by migrate")
     reader.add_argument("--lore", type=Path, required=True, help="Path to the pinned standalone Lore CLI")
+    reader.add_argument(
+        "--archive-excluded", action="store_true",
+        help="Require and verify the non-native Git archival sidecar (excluded-archive/)",
+    )
     _add_remote_options(reader)
     for tool in (writer, reader):
         verbosity = tool.add_mutually_exclusive_group()
@@ -151,12 +193,16 @@ def main():
                     args.source, args.tip, args.output, all_branches=args.all_branches,
                     resume=args.resume, cli=args.lore, exclude=exclude,
                     remote_url=args.remote_url, remote_auth=remote_auth, on_progress=on_progress,
+                    remote_retries=args.remote_retries, remote_retry_delay=args.remote_retry_delay,
+                    archive_excluded=args.archive_excluded,
                 )
             elif args.command == "verify":
                 plan = verify(
                     args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
                     all_branches=args.all_branches, exclude=exclude,
                     remote_url=args.remote_url, remote_auth=remote_auth, on_progress=on_progress,
+                    remote_retries=args.remote_retries, remote_retry_delay=args.remote_retry_delay,
+                    archive_excluded=args.archive_excluded,
                 )
             else:
                 plan = preflight(args.source, args.tip, all_branches=args.all_branches, exclude=exclude)

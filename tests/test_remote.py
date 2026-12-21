@@ -26,7 +26,15 @@ from experiments.phase0.git_fixture import (
     sign_commit,
 )
 from git2lore.preflight import PreflightError
-from git2lore.remote import parse_remote_url, redact_secrets, resolve_remote_auth, wait_for_remote_branches
+from git2lore.remote import (
+    is_auth_error,
+    is_transient_remote_error,
+    parse_remote_url,
+    redact_secrets,
+    resolve_remote_auth,
+    retry_remote,
+    wait_for_remote_branches,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 LORE_CLI = os.environ.get("GIT2LORE_LORE_CLI")
@@ -129,6 +137,63 @@ class RemoteUrlTest(unittest.TestCase):
             with self.assertRaises(PreflightError):
                 resolve_remote_auth("grpcs://127.0.0.1:50051/repo", auth_mode="invalid")
 
+    def test_retry_remote_handles_transient_token_refresh_and_permanent_errors(self):
+        self.assertTrue(is_transient_remote_error('{"errorCode":28,"message":"Disconnected from server"}'))
+        self.assertTrue(is_transient_remote_error("Connection reset by peer"))
+        self.assertFalse(is_transient_remote_error("Remote Lore branch 'main' has a divergent tip"))
+        self.assertFalse(is_transient_remote_error("Remote Lore repository already exists"))
+        self.assertTrue(is_auth_error("Lore error 17: Not authorized to access repository"))
+
+        calls = []
+
+        def flaky(_auth):
+            calls.append(1)
+            if len(calls) < 3:
+                raise RuntimeError("Disconnected from server")
+            return "ok"
+
+        self.assertEqual(retry_remote(flaky, retries=3, delay=0.001), "ok")
+        self.assertEqual(len(calls), 3)
+
+        # Permanent error must not retry.
+        perm_calls = []
+
+        def permanent(_auth):
+            perm_calls.append(1)
+            raise RuntimeError("Lore error 41: The branch's latest revision has moved on")
+
+        with self.assertRaises(RuntimeError):
+            retry_remote(permanent, retries=3, delay=0.001)
+        self.assertEqual(len(perm_calls), 1)
+
+        # Auth error retries only when token file contents actually changed.
+        with TemporaryDirectory(prefix="git2lore-refresh-unit-") as td:
+            tok = Path(td) / "tok"
+            tok.write_text("expired-tok\n", encoding="utf-8")
+            auth = resolve_remote_auth("grpcs://127.0.0.1:50051/repo", access_token_file=tok)
+            seen = []
+
+            def needs_fresh(cur):
+                seen.append(cur.access_token)
+                if cur.access_token == "expired-tok":
+                    tok.write_text("fresh-tok\n", encoding="utf-8")
+                    raise RuntimeError("Lore error 17: Not authorized")
+                return cur.access_token
+
+            self.assertEqual(retry_remote(needs_fresh, auth=auth, retries=2, delay=0.001), "fresh-tok")
+            self.assertEqual(seen, ["expired-tok", "fresh-tok"])
+
+            auth_fresh = resolve_remote_auth("grpcs://127.0.0.1:50051/repo", access_token_file=tok)
+            same_seen = []
+
+            def unchanged_fail(cur):
+                same_seen.append(cur.access_token)
+                raise RuntimeError("Lore error 17: Not authorized")
+
+            with self.assertRaises(RuntimeError):
+                retry_remote(unchanged_fail, auth=auth_fresh, retries=2, delay=0.001)
+            self.assertEqual(len(same_seen), 1)
+
     def test_migrate_remote_requires_lore_cli(self):
         with TemporaryDirectory(prefix="git2lore-remote-cli-") as directory:
             source = Path(directory) / "git"
@@ -193,8 +258,10 @@ port = {cls.http_port}
 health_only = true
 [immutable_store.local]
 path = "{store_dir.as_posix()}"
+flush_delay_seconds = 1
 [mutable_store.local]
 path = "{store_dir.as_posix()}"
+flush_delay_seconds = 1
 [lock_store.local]
 path = "{store_dir.as_posix()}"
 """,
@@ -641,8 +708,10 @@ baseline_access = "reachable"
 client_id = "lore-test-client"
 [immutable_store.local]
 path = "{store_dir.as_posix()}"
+flush_delay_seconds = 1
 [mutable_store.local]
 path = "{store_dir.as_posix()}"
+flush_delay_seconds = 1
 [lock_store.local]
 path = "{store_dir.as_posix()}"
 """,
@@ -782,3 +851,419 @@ path = "{store_dir.as_posix()}"
         self.assertEqual(ver_lore.returncode, 0, ver_lore.stdout + ver_lore.stderr)
         self.assertEqual(json.loads(ver_lore.stdout)["status"], "pass")
         self.assertEqual(directory_fingerprint(self.source), before)
+
+
+class _FaultProxy:
+    """Pure-stdlib loopback TCP proxy for latency and transient unavailability tests."""
+
+    def __init__(self, target_host, target_port, *, latency_s=0.0, refuse_first_n=0):
+        self.target_host = target_host
+        self.target_port = target_port
+        self.latency_s = latency_s
+        self.refuse_first_n = refuse_first_n
+        self.accepted = 0
+        self.refused = 0
+        self._stop = threading.Event()
+        self._sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+        self._sock.setsockopt(socket.SOL_SOCKET, socket.SO_REUSEADDR, 1)
+        self._sock.bind(("127.0.0.1", 0))
+        self.port = self._sock.getsockname()[1]
+        self._sock.listen(32)
+        self._sock.settimeout(0.2)
+        self._thread = threading.Thread(target=self._serve, daemon=True)
+        self._thread.start()
+
+    def _pipe(self, src, dst):
+        try:
+            while not self._stop.is_set():
+                data = src.recv(16384)
+                if not data:
+                    break
+                if self.latency_s > 0:
+                    time.sleep(self.latency_s)
+                dst.sendall(data)
+        except OSError:
+            pass
+        finally:
+            for s in (src, dst):
+                try:
+                    s.shutdown(socket.SHUT_RDWR)
+                except OSError:
+                    pass
+                s.close()
+
+    def _serve(self):
+        while not self._stop.is_set():
+            try:
+                client, _ = self._sock.accept()
+            except socket.timeout:
+                continue
+            except OSError:
+                break
+            if self.refused < self.refuse_first_n:
+                self.refused += 1
+                client.close()
+                continue
+            self.accepted += 1
+            try:
+                upstream = socket.create_connection((self.target_host, self.target_port), timeout=5)
+            except OSError:
+                client.close()
+                continue
+            threading.Thread(target=self._pipe, args=(client, upstream), daemon=True).start()
+            threading.Thread(target=self._pipe, args=(upstream, client), daemon=True).start()
+
+    def close(self):
+        self._stop.set()
+        try:
+            self._sock.close()
+        except OSError:
+            pass
+        self._thread.join(timeout=3)
+
+
+@unittest.skipUnless(
+    LORE_CLI and LORE_SERVER and SDK_AVAILABLE and OPENSSL,
+    "Requires pinned Lore SDK, GIT2LORE_LORE_CLI, GIT2LORE_LORE_SERVER, and OpenSSL",
+)
+class RemoteRealisticFaultAndAuthTest(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls._temp = TemporaryDirectory(prefix="git2lore-fault-auth-")
+        cls.addClassCleanup(cls._temp.cleanup)
+        cls.root = Path(cls._temp.name)
+        cls.ca_key, cls.ca_cert = cls.root / "ca.key", cls.root / "ca.crt"
+        subprocess.run(
+            [OPENSSL, "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(cls.ca_key),
+             "-out", str(cls.ca_cert), "-days", "2", "-subj", "/CN=git2lore-fault-ca"],
+            check=True, capture_output=True,
+        )
+        cls.jwt_key = cls.root / "jwt.key"
+        subprocess.run(
+            [OPENSSL, "genpkey", "-algorithm", "RSA", "-pkeyopt", "rsa_keygen_bits:2048", "-out", str(cls.jwt_key)],
+            check=True, capture_output=True,
+        )
+        mod_hex = subprocess.check_output(
+            [OPENSSL, "rsa", "-in", str(cls.jwt_key), "-modulus", "-noout"], text=True
+        ).strip().split("=")[1]
+        cls.jwks_port = _free_port()
+        cls.issuer = f"http://127.0.0.1:{cls.jwks_port}"
+        jwks_bytes = json.dumps({"keys": [{
+            "kty": "RSA", "use": "sig", "alg": "RS256", "kid": "k1",
+            "n": _b64u(bytes.fromhex(mod_hex)), "e": _b64u((65537).to_bytes(3, "big")),
+        }]}).encode("utf-8")
+        oidc_bytes = json.dumps({
+            "issuer": cls.issuer,
+            "jwks_uri": f"{cls.issuer}/jwks.json",
+            "token_endpoint": f"{cls.issuer}/token",
+            "authorization_endpoint": f"{cls.issuer}/auth",
+            "device_authorization_endpoint": f"{cls.issuer}/device",
+        }).encode("utf-8")
+
+        def make_jwt_local(exp_offset, *, include_domain=True):
+            now = int(time.time())
+            claims = {"iss": cls.issuer, "aud": "lore-test", "sub": "bot-user", "iat": now - 10, "exp": now + exp_offset}
+            if include_domain:
+                claims["root_domains"] = ["127.0.0.1"]
+            hdr = _b64u(json.dumps({"alg": "RS256", "typ": "JWT", "kid": "k1"}, separators=(",", ":")).encode("utf-8"))
+            body = _b64u(json.dumps(claims, separators=(",", ":")).encode("utf-8"))
+            sig = subprocess.check_output([OPENSSL, "dgst", "-sha256", "-sign", str(cls.jwt_key)], input=f"{hdr}.{body}".encode("ascii"))
+            return f"{hdr}.{body}.{_b64u(sig)}"
+
+        cls._make_jwt = staticmethod(make_jwt_local)
+
+        class OidcHandler(http.server.BaseHTTPRequestHandler):
+            def do_GET(self):
+                body = oidc_bytes if "openid-configuration" in self.path else jwks_bytes
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def do_POST(self):
+                length = int(self.headers.get("Content-Length", "0"))
+                _ = self.rfile.read(length)
+                body = json.dumps({
+                    "access_token": make_jwt_local(600, include_domain=True),
+                    "token_type": "Bearer",
+                    "expires_in": 600,
+                }).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(body)))
+                self.end_headers()
+                self.wfile.write(body)
+
+            def log_message(self, *args):
+                pass
+
+        cls._httpd = http.server.HTTPServer(("127.0.0.1", cls.jwks_port), OidcHandler)
+        threading.Thread(target=cls._httpd.serve_forever, daemon=True).start()
+        cls.addClassCleanup(cls._httpd.shutdown)
+
+    def _make_leaf(self, prefix, san, *, expired=False):
+        key = self.root / f"{prefix}.key"
+        csr = self.root / f"{prefix}.csr"
+        crt = self.root / f"{prefix}.crt"
+        ext = self.root / f"{prefix}.ext"
+        ext.write_text(
+            f"[v3]\nsubjectAltName={san}\nkeyUsage=digitalSignature,keyEncipherment\nextendedKeyUsage=serverAuth\n",
+            encoding="utf-8",
+        )
+        subprocess.run([OPENSSL, "req", "-newkey", "rsa:2048", "-nodes", "-keyout", str(key), "-out", str(csr), "-subj", "/CN=test"], check=True, capture_output=True)
+        if not expired:
+            subprocess.run([OPENSSL, "x509", "-req", "-in", str(csr), "-CA", str(self.ca_cert), "-CAkey", str(self.ca_key),
+                            "-CAcreateserial", "-out", str(crt), "-days", "1", "-extfile", str(ext), "-extensions", "v3"], check=True, capture_output=True)
+        else:
+            ca_dir = self.root / f"cadb-{prefix}"
+            (ca_dir / "newcerts").mkdir(parents=True)
+            (ca_dir / "index.txt").write_text("", encoding="utf-8")
+            (ca_dir / "serial").write_text("01\n", encoding="utf-8")
+            cnf = ca_dir / "ca.cnf"
+            cnf.write_text(
+                f"[ca]\ndefault_ca = CA_default\n[CA_default]\n"
+                f"dir = {ca_dir.as_posix()}\ndatabase = {ca_dir.as_posix()}/index.txt\n"
+                f"new_certs_dir = {ca_dir.as_posix()}/newcerts\nserial = {ca_dir.as_posix()}/serial\n"
+                f"certificate = {self.ca_cert.as_posix()}\nprivate_key = {self.ca_key.as_posix()}\n"
+                f"default_md = sha256\npolicy = policy_any\n[policy_any]\ncommonName = supplied\n",
+                encoding="utf-8",
+            )
+            subprocess.run(
+                [OPENSSL, "ca", "-batch", "-config", str(cnf), "-in", str(csr), "-out", str(crt),
+                 "-startdate", "20200101000000Z", "-enddate", "20200102000000Z", "-extfile", str(ext), "-extensions", "v3"],
+                check=True, capture_output=True,
+            )
+        return key, crt
+
+    def _start_server(self, store_dir, cert_file, key_file, rpc_port=None):
+        rpc_port = rpc_port or _free_port()
+        http_port = _free_port()
+        cfg_dir = store_dir.parent / f"cfg-{rpc_port}-{time.monotonic_ns()}"
+        cfg_dir.mkdir(parents=True, exist_ok=True)
+        (cfg_dir / "local.toml").write_text(
+            f"""[server.quic]
+host = "127.0.0.1"
+port = {rpc_port}
+[server.quic.certificate]
+cert_file = "{cert_file.as_posix()}"
+pkey_file = "{key_file.as_posix()}"
+[server.grpc]
+host = "127.0.0.1"
+port = {rpc_port}
+verify_client_certs = false
+[server.grpc.certificate]
+cert_file = "{cert_file.as_posix()}"
+pkey_file = "{key_file.as_posix()}"
+[server.http]
+host = "127.0.0.1"
+port = {http_port}
+health_only = true
+[server.auth]
+jwt_issuer = ["{self.issuer}"]
+jwt_audience = ["lore-test"]
+implicit_actions = ["read", "write", "admin"]
+baseline_access = "reachable"
+[server.auth.oidc]
+client_id = "lore-bot"
+[immutable_store.local]
+path = "{store_dir.as_posix()}"
+flush_delay_seconds = 1
+[mutable_store.local]
+path = "{store_dir.as_posix()}"
+flush_delay_seconds = 1
+[lock_store.local]
+path = "{store_dir.as_posix()}"
+""",
+            encoding="utf-8",
+        )
+        log = (cfg_dir / "server.log").open("wb")
+        proc = subprocess.Popen([LORE_SERVER, "--config", str(cfg_dir), "--env", "local"], stdout=log, stderr=subprocess.STDOUT)
+        deadline = time.time() + 30
+        while time.time() < deadline:
+            if proc.poll() is not None:
+                log.close()
+                raise RuntimeError("loreserver exited early: " + (cfg_dir / "server.log").read_text("utf-8", errors="replace")[-1000:])
+            try:
+                with socket.create_connection(("127.0.0.1", rpc_port), timeout=1):
+                    return proc, log, rpc_port
+            except OSError:
+                time.sleep(0.2)
+        proc.terminate()
+        log.close()
+        raise RuntimeError("loreserver did not start in time")
+
+    def _stop_server(self, proc, log):
+        if proc.poll() is None:
+            proc.terminate()
+            try:
+                proc.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                proc.kill()
+                proc.wait(timeout=10)
+        log.close()
+
+    def _run_cli(self, source, output, subcommand, *arguments, env_extra=None):
+        env = dict(os.environ)
+        for key in ("SSL_CERT_FILE", "LORE_ACCESS_TOKEN", "LORE_IDENTITY_TOKEN", "LORE_AUTH_MODE", "LORE_AUTH_STORE", "LORE_AUTH_PATH"):
+            env.pop(key, None)
+        if env_extra:
+            env.update(env_extra)
+        return subprocess.run(
+            [sys.executable, "-B", "-m", "git2lore", subcommand, "--source", str(source),
+             "--tip", "refs/heads/main", "--output", str(output), "--lore", LORE_CLI, *arguments],
+            cwd=ROOT, env=env, capture_output=True, encoding="utf-8", timeout=180,
+        )
+
+    def test_hostname_mismatch_and_expired_cert_renewal(self):
+        with TemporaryDirectory(prefix="git2lore-cert-case-") as td:
+            work = Path(td)
+            source = work / "git"
+            store = work / "store"
+            store.mkdir()
+            create_git_fixture(source)
+            tok_file = work / "tok"
+            tok_file.write_text(self._make_jwt(600) + "\n", encoding="utf-8")
+
+            # 1. Hostname/SAN mismatch must be refused even when CA is trusted.
+            bad_k, bad_c = self._make_leaf("wrong-san", "DNS:wrong.example.invalid")
+            p1, l1, port1 = self._start_server(store, bad_c, bad_k)
+            try:
+                out_bad = work / "out-bad-san"
+                res = self._run_cli(source, out_bad, "migrate", "--remote-url", f"grpcs://127.0.0.1:{port1}/san-repo",
+                                    "--ca-cert", str(self.ca_cert), "--access-token-file", str(tok_file))
+                self.assertEqual(res.returncode, 1)
+                self.assertFalse(out_bad.exists())
+            finally:
+                self._stop_server(p1, l1)
+
+            # 2. Expired TLS leaf cert must be refused; renewing with same CA succeeds.
+            exp_k, exp_c = self._make_leaf("expired", "IP:127.0.0.1,DNS:localhost", expired=True)
+            p2, l2, port2 = self._start_server(store, exp_c, exp_k)
+            try:
+                out_exp = work / "out-exp-cert"
+                res_exp = self._run_cli(source, out_exp, "migrate", "--remote-url", f"grpcs://127.0.0.1:{port2}/exp-repo",
+                                        "--ca-cert", str(self.ca_cert), "--access-token-file", str(tok_file))
+                self.assertEqual(res_exp.returncode, 1)
+                self.assertFalse(out_exp.exists())
+            finally:
+                self._stop_server(p2, l2)
+
+            ok_k, ok_c = self._make_leaf("renewed", "IP:127.0.0.1,DNS:localhost")
+            p3, l3, port3 = self._start_server(store, ok_c, ok_k, rpc_port=port2)
+            try:
+                out_ok = work / "out-renewed"
+                url = f"grpcs://127.0.0.1:{port3}/renewed-repo"
+                mg = self._run_cli(source, out_ok, "migrate", "--remote-url", url, "--ca-cert", str(self.ca_cert), "--access-token-file", str(tok_file))
+                self.assertEqual(mg.returncode, 0, mg.stderr)
+                vr = self._run_cli(source, out_ok, "verify", "--remote-url", url, "--ca-cert", str(self.ca_cert), "--access-token-file", str(tok_file))
+                self.assertEqual(vr.returncode, 0, vr.stdout + vr.stderr)
+                self.assertEqual(json.loads(vr.stdout)["status"], "pass")
+            finally:
+                self._stop_server(p3, l3)
+
+    def test_expired_jwt_and_oidc_store_and_fault_proxy_restart_recovery(self):
+        with TemporaryDirectory(prefix="git2lore-fault-case-") as td:
+            work = Path(td)
+            source = work / "git"
+            store = work / "store"
+            store.mkdir()
+            create_git_fixture(source)
+            ok_k, ok_c = self._make_leaf("fault-ok", "IP:127.0.0.1,DNS:localhost")
+            proc, log, rpc_port = self._start_server(store, ok_c, ok_k)
+            proxy = _FaultProxy("127.0.0.1", rpc_port, latency_s=0.015, refuse_first_n=2)
+            try:
+                # 1. Expired JWT fails before output without leaking token.
+                exp_tok = self._make_jwt(-300)
+                exp_file = work / "exp.tok"
+                exp_file.write_text(exp_tok + "\n", encoding="utf-8")
+                out_exp = work / "out-exp-jwt"
+                res_exp = self._run_cli(source, out_exp, "migrate", "--remote-url", f"grpcs://127.0.0.1:{rpc_port}/exp-jwt",
+                                        "--ca-cert", str(self.ca_cert), "--access-token-file", str(exp_file), "--remote-retries", "0")
+                self.assertEqual(res_exp.returncode, 1)
+                self.assertNotIn(exp_tok, res_exp.stderr)
+                self.assertFalse(out_exp.exists())
+
+                # 2. Isolated OIDC client_credentials login (no LORE_ACCESS_TOKEN or --access-token-file!).
+                auth_dir = work / "auth-store"
+                auth_dir.mkdir()
+                oidc_env = {
+                    "SSL_CERT_FILE": str(self.ca_cert),
+                    "LORE_AUTH_STORE": "fallback",
+                    "LORE_AUTH_PATH": str(auth_dir),
+                    "LORE_CLIENT_SECRET": "synthetic-oidc-secret",
+                }
+                login = subprocess.run(
+                    [LORE_CLI, "--json", "auth", "login", "--client-id", "lore-bot", "--no-browser", f"grpcs://127.0.0.1:{rpc_port}"],
+                    env=dict(os.environ, **oidc_env), capture_output=True, text=True, timeout=20,
+                )
+                self.assertEqual(login.returncode, 0, login.stdout + login.stderr)
+
+                out_oidc = work / "out-oidc"
+                url_oidc = f"grpcs://127.0.0.1:{rpc_port}/oidc-repo"
+                mg_oidc = self._run_cli(source, out_oidc, "migrate", "--remote-url", url_oidc, env_extra=oidc_env)
+                self.assertEqual(mg_oidc.returncode, 0, mg_oidc.stderr)
+                vr_oidc = self._run_cli(source, out_oidc, "verify", "--remote-url", url_oidc, env_extra=oidc_env)
+                self.assertEqual(vr_oidc.returncode, 0, vr_oidc.stdout + vr_oidc.stderr)
+                self.assertEqual(json.loads(vr_oidc.stdout)["status"], "pass")
+
+                # 3. Transient proxy refusals + latency recover via bounded retries.
+                good_tok = work / "good.tok"
+                good_tok.write_text(self._make_jwt(600) + "\n", encoding="utf-8")
+                out_proxy = work / "out-proxy"
+                url_proxy = f"grpcs://127.0.0.1:{proxy.port}/proxy-repo"
+                mg_proxy = self._run_cli(
+                    source, out_proxy, "migrate", "--remote-url", url_proxy,
+                    "--ca-cert", str(self.ca_cert), "--access-token-file", str(good_tok),
+                    "--remote-retries", "4", "--remote-retry-delay", "0.2",
+                )
+                self.assertEqual(mg_proxy.returncode, 0, mg_proxy.stderr)
+                self.assertGreaterEqual(proxy.refused, 2)
+                vr_proxy = self._run_cli(
+                    source, out_proxy, "verify", "--remote-url", url_proxy,
+                    "--ca-cert", str(self.ca_cert), "--access-token-file", str(good_tok),
+                )
+                self.assertEqual(vr_proxy.returncode, 0, vr_proxy.stdout + vr_proxy.stderr)
+
+                # 4. Server restart between interrupted push and --resume preserves everything.
+                out_rst = work / "out-restart"
+                url_rst = f"grpcs://127.0.0.1:{rpc_port}/restart-repo"
+                git(source, "branch", "alias-tip", commit_ids(source)[-1])
+                stop_script = """
+import os, sys
+from pathlib import Path
+from git2lore import lore_writer
+from git2lore.migrate import migrate
+from git2lore.remote import resolve_remote_auth
+
+orig = lore_writer.push_branch
+def stop_one(*a, **kw):
+    res = orig(*a, **kw)
+    os._exit(87)
+lore_writer.push_branch = stop_one
+auth = resolve_remote_auth(sys.argv[4], ca_cert=Path(sys.argv[5]), access_token_file=Path(sys.argv[6]))
+migrate(Path(sys.argv[1]), "main", Path(sys.argv[2]), all_branches=True, cli=Path(sys.argv[3]), remote_url=sys.argv[4], remote_auth=auth)
+"""
+                stopped = subprocess.run(
+                    [sys.executable, "-B", "-c", stop_script, str(source), str(out_rst), LORE_CLI, url_rst, str(self.ca_cert), str(good_tok)],
+                    cwd=ROOT, capture_output=True, encoding="utf-8", timeout=90,
+                )
+                self.assertEqual(stopped.returncode, 87, stopped.stderr)
+                # Wait past flush_delay_seconds=1 so the local store index persists before hard terminate.
+                time.sleep(1.5)
+                self._stop_server(proc, log)
+                proc, log, _ = self._start_server(store, ok_c, ok_k, rpc_port=rpc_port)
+                resumed = self._run_cli(
+                    source, out_rst, "migrate", "--all-branches", "--resume", "--remote-url", url_rst,
+                    "--ca-cert", str(self.ca_cert), "--access-token-file", str(good_tok),
+                )
+                self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                ver_rst = self._run_cli(
+                    source, out_rst, "verify", "--all-branches", "--remote-url", url_rst,
+                    "--ca-cert", str(self.ca_cert), "--access-token-file", str(good_tok),
+                )
+                self.assertEqual(ver_rst.returncode, 0, ver_rst.stdout + ver_rst.stderr)
+                self.assertEqual(json.loads(ver_rst.stdout)["status"], "pass")
+            finally:
+                proxy.close()
+                self._stop_server(proc, log)

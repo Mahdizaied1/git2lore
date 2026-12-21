@@ -1,4 +1,4 @@
-"""Helpers for remote-bound Lore repositories, TLS/auth handling, and verification."""
+"""Helpers for remote-bound Lore repositories, TLS/auth handling, retries, and verification."""
 
 import os
 import time
@@ -16,6 +16,45 @@ SECURE_SCHEMES = frozenset({"lores", "grpcs"})
 LOOPBACK_HOSTS = frozenset({"127.0.0.1", "::1", "localhost"})
 AUTH_MODES = frozenset({"auto", "grpc", "oidc"})
 ZERO_HASH = "0" * 64
+DEFAULT_REMOTE_RETRIES = 3
+DEFAULT_REMOTE_RETRY_DELAY = 1.0
+MAX_RETRY_BACKOFF = 10.0
+
+_TRANSIENT_MARKERS = (
+    "disconnected from server",
+    '"errorcode":28',
+    '"errorcode": 28',
+    "lore error 28",
+    "connection refused",
+    "connection reset",
+    "broken pipe",
+    "timed out",
+    "temporarily unavailable",
+    "eof while parsing",
+    "transport error",
+    "h2 protocol error",
+)
+_PERMANENT_MARKERS = (
+    "already exists",
+    "divergent tip",
+    "unexpected branches",
+    '"errorcode":41',
+    '"errorcode": 41',
+    "moved on",
+    "certificate",
+    "unknown issuer",
+    "invalid peer",
+)
+_AUTH_MARKERS = (
+    "not authenticated",
+    "not authorized",
+    '"errorcode":16',
+    '"errorcode": 16',
+    '"errorcode":17',
+    '"errorcode": 17',
+    "lore error 16",
+    "lore error 17",
+)
 
 
 @dataclass(frozen=True)
@@ -27,10 +66,95 @@ class RemoteAuth:
     identity: str = ""
     auth_mode: str = "auto"
     ca_cert: Path | None = None
+    access_token_file: Path | None = None
+    identity_token_file: Path | None = None
 
     @property
     def has_tokens(self) -> bool:
         return bool(self.access_token or self.identity_token)
+
+    @property
+    def can_refresh(self) -> bool:
+        return self.access_token_file is not None or self.identity_token_file is not None
+
+    def refreshed(self) -> "RemoteAuth":
+        """Re-read token files from disk to pick up rotated credentials."""
+        if not self.can_refresh:
+            return self
+        access = (
+            read_token_file(self.access_token_file, "access token")
+            if self.access_token_file is not None
+            else self.access_token
+        )
+        identity_tok = (
+            read_token_file(self.identity_token_file, "identity token")
+            if self.identity_token_file is not None
+            else self.identity_token
+        )
+        return RemoteAuth(
+            access_token=access,
+            identity_token=identity_tok,
+            identity=self.identity,
+            auth_mode=self.auth_mode,
+            ca_cert=self.ca_cert,
+            access_token_file=self.access_token_file,
+            identity_token_file=self.identity_token_file,
+        )
+
+
+def is_transient_remote_error(message: str) -> bool:
+    low = (message or "").lower()
+    if any(marker in low for marker in _PERMANENT_MARKERS):
+        return False
+    return any(marker in low for marker in _TRANSIENT_MARKERS)
+
+
+def is_auth_error(message: str) -> bool:
+    low = (message or "").lower()
+    return any(marker in low for marker in _AUTH_MARKERS)
+
+
+def retry_remote(
+    operation,
+    *,
+    auth: RemoteAuth | None = None,
+    retries: int = DEFAULT_REMOTE_RETRIES,
+    delay: float = DEFAULT_REMOTE_RETRY_DELAY,
+    on_retry=None,
+):
+    """Run a remote operation with bounded retries on transient transport errors or rotated token files."""
+    current_auth = auth
+    attempt = 0
+    while True:
+        try:
+            return operation(current_auth)
+        except Exception as error:
+            if attempt >= retries:
+                raise
+            message = str(error)
+            if is_auth_error(message) and current_auth is not None and current_auth.can_refresh:
+                new_auth = current_auth.refreshed()
+                if (new_auth.access_token, new_auth.identity_token) != (
+                    current_auth.access_token, current_auth.identity_token
+                ):
+                    current_auth = new_auth
+                    attempt += 1
+                    if on_retry is not None:
+                        on_retry(attempt, retries, "refreshed token")
+                    continue
+                raise
+            if not is_transient_remote_error(message):
+                raise
+            attempt += 1
+            backoff = min(MAX_RETRY_BACKOFF, delay * (2 ** (attempt - 1)))
+            if on_retry is not None:
+                on_retry(attempt, retries, f"transient error, waiting {backoff:.1f}s")
+            time.sleep(backoff)
+            if current_auth is not None and current_auth.can_refresh:
+                try:
+                    current_auth = current_auth.refreshed()
+                except PreflightError:
+                    pass
 
 
 def parse_remote_url(url: str) -> tuple[str, str, str]:
@@ -110,13 +234,16 @@ def resolve_remote_auth(
             raise PreflightError(f"CA certificate file does not exist or is not a file: {candidate}")
         resolved_ca = candidate.resolve()
 
-    if access_token_file is not None:
-        access_token = read_token_file(Path(access_token_file), "access token")
+    resolved_access_file = Path(access_token_file).resolve() if access_token_file is not None else None
+    resolved_identity_file = Path(identity_token_file).resolve() if identity_token_file is not None else None
+
+    if resolved_access_file is not None:
+        access_token = read_token_file(resolved_access_file, "access token")
     else:
         access_token = _validate_token_value(os.environ.get("LORE_ACCESS_TOKEN", ""), "LORE_ACCESS_TOKEN")
 
-    if identity_token_file is not None:
-        identity_token = read_token_file(Path(identity_token_file), "identity token")
+    if resolved_identity_file is not None:
+        identity_token = read_token_file(resolved_identity_file, "identity token")
     else:
         identity_token = _validate_token_value(os.environ.get("LORE_IDENTITY_TOKEN", ""), "LORE_IDENTITY_TOKEN")
 
@@ -142,6 +269,8 @@ def resolve_remote_auth(
         identity=resolved_identity,
         auth_mode=resolved_mode,
         ca_cert=resolved_ca,
+        access_token_file=resolved_access_file,
+        identity_token_file=resolved_identity_file,
     )
 
 
@@ -228,16 +357,38 @@ def configured_remote_url(lore_dir) -> str:
     return config.get("remote_url", "")
 
 
-def require_fresh_remote(cli, remote_url: str, auth: RemoteAuth | None = None) -> None:
+def require_fresh_remote(
+    cli,
+    remote_url: str,
+    auth: RemoteAuth | None = None,
+    *,
+    retries: int = DEFAULT_REMOTE_RETRIES,
+    delay: float = DEFAULT_REMOTE_RETRY_DELAY,
+    on_retry=None,
+) -> None:
     server_url, repo_name, normalized = parse_remote_url(remote_url)
-    events = cli_events(cli, None, "repository", "list", server_url, offline=False, auth=auth)
+    events = retry_remote(
+        lambda cur: cli_events(cli, None, "repository", "list", server_url, offline=False, auth=cur),
+        auth=auth, retries=retries, delay=delay, on_retry=on_retry,
+    )
     for entry in event_data(events, "repositoryListEntry"):
         if entry.get("name") == repo_name:
             raise PreflightError(f"Remote Lore repository already exists: {normalized}")
 
 
-def inspect_remote_branches(cli, repository, auth: RemoteAuth | None = None) -> dict[str, dict]:
-    events = cli_events(cli, repository, "--remote", "branch", "list", offline=False, auth=auth)
+def inspect_remote_branches(
+    cli,
+    repository,
+    auth: RemoteAuth | None = None,
+    *,
+    retries: int = DEFAULT_REMOTE_RETRIES,
+    delay: float = DEFAULT_REMOTE_RETRY_DELAY,
+    on_retry=None,
+) -> dict[str, dict]:
+    events = retry_remote(
+        lambda cur: cli_events(cli, repository, "--remote", "branch", "list", offline=False, auth=cur),
+        auth=auth, retries=retries, delay=delay, on_retry=on_retry,
+    )
     listed = event_data(events, "branchListEntry")
     if any(entry.get("archived") or entry.get("location") != "remote" for entry in listed):
         raise PreflightError("Remote Lore repository contains an archived or non-remote branch")
@@ -260,12 +411,22 @@ def validate_remote_for_push(remote_branches, expected_tips, hashes) -> set[str]
 
 
 def wait_for_remote_branches(
-    cli, repository, expected_tips, hashes, timeout=15.0, interval=0.25, auth: RemoteAuth | None = None
+    cli,
+    repository,
+    expected_tips,
+    hashes,
+    timeout=15.0,
+    interval=0.25,
+    auth: RemoteAuth | None = None,
+    *,
+    retries: int = DEFAULT_REMOTE_RETRIES,
+    delay: float = DEFAULT_REMOTE_RETRY_DELAY,
+    on_retry=None,
 ) -> None:
     """Confirm that loreserver's branch listing exposes every pushed branch and tip."""
     deadline = time.monotonic() + timeout
     while True:
-        branches = inspect_remote_branches(cli, repository, auth=auth)
+        branches = inspect_remote_branches(cli, repository, auth=auth, retries=retries, delay=delay, on_retry=on_retry)
         already = validate_remote_for_push(branches, expected_tips, hashes)
         if already == expected_tips.keys():
             return

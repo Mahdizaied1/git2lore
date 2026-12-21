@@ -40,7 +40,15 @@ from lore.types.args import (
 from lore.types.enums import LoreAuthMode, LoreEventTag, LoreNodeType
 
 from .lore_cli import LORE_BUILD
-from .remote import expected_branch_tips, push_order, redact_secrets, sdk_tls_env
+from .remote import (
+    DEFAULT_REMOTE_RETRIES,
+    DEFAULT_REMOTE_RETRY_DELAY,
+    expected_branch_tips,
+    push_order,
+    redact_secrets,
+    retry_remote,
+    sdk_tls_env,
+)
 
 SDK_VERSION = "0.16.0"
 PUT_BATCH_OBJECTS = 256
@@ -375,10 +383,17 @@ def flush_store(settings, store):
 def write_graph(repository, plan, snapshot, metadata, read_payload, progress=None, *,
                 resume=False, remote_url=None, server_url=None, remote_auth=None,
                 prepare_commit=None, verify_before_push=None, remote_publish_plan=None,
-                on_progress=None):
+                on_progress=None, remote_retries=DEFAULT_REMOTE_RETRIES,
+                remote_retry_delay=DEFAULT_REMOTE_RETRY_DELAY):
     """Commit each Git snapshot against its exact first and optional second parent."""
     settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True, sync_data=True)
     total = len(plan.parents)
+    active_auth = remote_auth
+
+    def report_retry(attempt, max_attempts, reason):
+        if on_progress is not None:
+            on_progress("retry", attempt, max_attempts, detail=f"attempt {attempt}/{max_attempts} ({reason})")
+
     try:
         if progress is None:
             try:
@@ -388,16 +403,24 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                         or not repository.is_dir() or any(repository.iterdir())):
                     raise
             if remote_url is not None:
-                remote_settings = LoreGlobalArgs(
-                    repository_path=str(repository), offline=False, no_gc=True, sync_data=True,
-                    **sdk_auth_kwargs(remote_auth),
-                )
-                with sdk_tls_env(remote_auth):
+                with sdk_tls_env(active_auth):
                     try:
-                        created, main = create_repository(remote_settings, repository_url=remote_url)
+                        def _create_remote(cur_auth):
+                            nonlocal active_auth
+                            active_auth = cur_auth
+                            remote_settings = LoreGlobalArgs(
+                                repository_path=str(repository), offline=False, no_gc=True, sync_data=True,
+                                **sdk_auth_kwargs(cur_auth),
+                            )
+                            return create_repository(remote_settings, repository_url=remote_url)
+
+                        created, main = retry_remote(
+                            _create_remote,
+                            auth=active_auth, retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+                        )
                     except Exception as error:
-                        if remote_auth is not None and remote_auth.has_tokens:
-                            raise RuntimeError(redact_secrets(str(error), remote_auth)) from None
+                        if active_auth is not None and active_auth.has_tokens:
+                            raise RuntimeError(redact_secrets(str(error), active_auth)) from None
                         raise
             else:
                 created, main = create_repository(settings)
@@ -458,29 +481,52 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                 if on_progress is not None:
                     on_progress("pre-push-verify", 0, total)
                 verify_before_push(hashes)
-            already_pushed = remote_publish_plan(hashes) if remote_publish_plan is not None else set()
+            if active_auth is not None and active_auth.can_refresh:
+                active_auth = active_auth.refreshed()
+            already_pushed = remote_publish_plan(hashes, active_auth) if remote_publish_plan is not None else set()
             expected_tips = expected_branch_tips(plan)
             ordered_branches = push_order(plan)
-            remote_settings = LoreGlobalArgs(
-                repository_path=str(repository), offline=False, no_gc=True, sync_data=True,
-                **sdk_auth_kwargs(remote_auth),
-            )
-            with sdk_tls_env(remote_auth):
+            with sdk_tls_env(active_auth):
                 try:
-                    with open_store(remote_settings, created, remote_url=server_url) as store:
-                        for index, name in enumerate(ordered_branches, start=1):
-                            if name not in already_pushed:
-                                pushed = push_branch(remote_settings, store, created.id, branch_ids[name])
-                                expected_hash = hashes[expected_tips[name]]
+                    for index, name in enumerate(ordered_branches, start=1):
+                        if active_auth is not None and active_auth.can_refresh:
+                            active_auth = active_auth.refreshed()
+                        if name not in already_pushed:
+                            attempt_seen = 0
+
+                            def _push_one(cur_auth, branch_name=name):
+                                nonlocal active_auth, already_pushed, attempt_seen
+                                active_auth = cur_auth
+                                if attempt_seen > 0 and remote_publish_plan is not None:
+                                    # Check if the branch landed right before a disconnect.
+                                    refreshed_pushed = remote_publish_plan(hashes, cur_auth)
+                                    already_pushed.update(refreshed_pushed)
+                                    if branch_name in already_pushed:
+                                        return
+                                attempt_seen += 1
+                                remote_settings = LoreGlobalArgs(
+                                    repository_path=str(repository), offline=False, no_gc=True, sync_data=True,
+                                    **sdk_auth_kwargs(cur_auth),
+                                )
+                                with open_store(remote_settings, created, remote_url=server_url) as store:
+                                    pushed = push_branch(remote_settings, store, created.id, branch_ids[branch_name])
+                                expected_hash = hashes[expected_tips[branch_name]]
                                 if pushed.remote_latest.hex() != expected_hash:
                                     raise RuntimeError(
-                                        f"Remote Lore branch {name!r} ended at {pushed.remote_latest.hex()}, expected {expected_hash}"
+                                        f"Remote Lore branch {branch_name!r} ended at {pushed.remote_latest.hex()}, "
+                                        f"expected {expected_hash}"
                                     )
-                            if on_progress is not None:
-                                on_progress("push", index, len(ordered_branches))
+
+                            retry_remote(
+                                _push_one,
+                                auth=active_auth, retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+                            )
+                            already_pushed.add(name)
+                        if on_progress is not None:
+                            on_progress("push", index, len(ordered_branches))
                 except Exception as error:
-                    if remote_auth is not None and remote_auth.has_tokens:
-                        raise RuntimeError(redact_secrets(str(error), remote_auth)) from None
+                    if active_auth is not None and active_auth.has_tokens:
+                        raise RuntimeError(redact_secrets(str(error), active_auth)) from None
                     raise
         return hashes
     finally:

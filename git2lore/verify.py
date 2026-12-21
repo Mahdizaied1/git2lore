@@ -11,16 +11,25 @@ from tempfile import TemporaryDirectory, TemporaryFile
 from .git_source import object_sizes
 from .graph import branch_plan, graph_mapping, linear_plan
 from .lfs import POINTER_LIMIT, parse_pointer, provenance
-from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
+from .lore_cli import LORE_BUILD, cli_events, event_data, lore_service_session, require_cli_version
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
 from .refs import excluded_refs, record_detached_heads, require_selected_branches
-from .remote import expected_branch_tips, inspect_remote_branches, parse_remote_url
+from .remote import (
+    DEFAULT_REMOTE_RETRIES,
+    DEFAULT_REMOTE_RETRY_DELAY,
+    expected_branch_tips,
+    inspect_remote_branches,
+    parse_remote_url,
+    retry_remote,
+)
+from .sidecar import verify_excluded_archive
 
 ZERO_HASH = "0" * 64
 BLOB_BATCH_BYTES = 16 * 1024 * 1024
 BLOB_BATCH_OBJECTS = 256
 DETAILS_BATCH_SIZE = 128
 TARGETS_THRESHOLD = 32
+SERVICE_THRESHOLD = 8
 HASH_CHUNK_BYTES = 256 * 1024
 
 
@@ -41,12 +50,15 @@ def copy_lore_store(lore_dir, target_dir):
     shutil.copytree(store, target_dir / ".lore")
 
 
-def inspect_lore_state(cli, repository, *, fast_local=False):
-    status = cli_events(cli, repository, "repository", "status", fast_local=fast_local)
+def inspect_lore_state(cli, repository, *, fast_local=False, service_env=None):
+    status = cli_events(cli, repository, "repository", "status", fast_local=fast_local, service_env=service_env)
     (details,) = event_data(status, "repositoryStatusRevision")
     if any(details[key] != ZERO_HASH for key in ("revisionStaged", "revisionMerged", "revisionRemote")):
         raise PreflightError("Lore store contains staged, merged or remote workspace state")
-    listed = event_data(cli_events(cli, repository, "branch", "list", fast_local=fast_local), "branchListEntry")
+    listed = event_data(
+        cli_events(cli, repository, "branch", "list", fast_local=fast_local, service_env=service_env),
+        "branchListEntry",
+    )
     if any(entry.get("archived") or entry.get("location") != "local" for entry in listed):
         raise PreflightError("Lore store contains an archived or remote branch")
     return bytes.fromhex(details["repository"]), {entry["name"]: entry for entry in listed}
@@ -138,9 +150,23 @@ def compact_metadata(records):
     return {record["key"]: metadata_digest(record["value"]) for record in records}, len(records)
 
 
+def _run_cli(cli, repository, *command, offline=True, auth=None, fast_local=False,
+             service_env=None, remote_retries=0, remote_retry_delay=1.0, on_retry=None):
+    if offline or remote_retries <= 0:
+        return cli_events(
+            cli, repository, *command, offline=offline, auth=auth,
+            fast_local=fast_local, service_env=service_env,
+        )
+    return retry_remote(
+        lambda cur: cli_events(cli, repository, *command, offline=False, auth=cur),
+        auth=auth, retries=remote_retries, delay=remote_retry_delay, on_retry=on_retry,
+    )
+
+
 def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, signed,
                      observed=None, *, offline=True, remote=False, auth=None, fast_local=False,
-                     cached_details=None):
+                     cached_details=None, service_env=None, remote_retries=0, remote_retry_delay=1.0,
+                     on_retry=None):
     git_parents, expected, is_signed = cached_details if cached_details is not None else git_details(source, commit)
     if is_signed:
         signed.append(commit)
@@ -149,7 +175,11 @@ def compare_metadata(report, cli, repository, source, commit, entry, branch, par
         report["errors"].append(f"Revision {number}: unexpected parent chain or revision number")
     if observed is None:
         cmd = ("--remote", "revision", "info", revision) if remote else ("revision", "info", revision)
-        info = cli_events(cli, repository, *cmd, offline=offline, auth=auth, fast_local=fast_local)
+        info = _run_cli(
+            cli, repository, *cmd, offline=offline, auth=auth, fast_local=fast_local,
+            service_env=service_env, remote_retries=remote_retries, remote_retry_delay=remote_retry_delay,
+            on_retry=on_retry,
+        )
         summaries = event_data(info, "revisionInfo")
         if len(summaries) != 1 or any(summaries[0].get(key) != entry[key] for key in entry):
             report["errors"].append(f"Revision {number}: Lore history and revision info disagree")
@@ -167,7 +197,8 @@ def compare_metadata(report, cli, repository, source, commit, entry, branch, par
     return mismatched
 
 
-def lore_file_info(cli, repository, revision, paths, *, offline=True, auth=None, fast_local=False):
+def lore_file_info(cli, repository, revision, paths, *, offline=True, auth=None, fast_local=False,
+                   service_env=None, remote_retries=0, remote_retry_delay=1.0, on_retry=None):
     result = {}
     if not paths:
         return result
@@ -180,9 +211,10 @@ def lore_file_info(cli, repository, revision, paths, *, offline=True, auth=None,
                 "\n".join(str(repository / PurePosixPath(path)) for path in paths) + "\n",
                 encoding="utf-8",
             )
-            events = cli_events(
+            events = _run_cli(
                 cli, repository, "file", "info", "--revision", revision, "--targets", str(targets_file),
-                offline=offline, auth=auth, fast_local=fast_local,
+                offline=offline, auth=auth, fast_local=fast_local, service_env=service_env,
+                remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=on_retry,
             )
             result.update((event["path"], event) for event in event_data(events, "fileInfo"))
         return result
@@ -192,16 +224,18 @@ def lore_file_info(cli, repository, revision, paths, *, offline=True, auth=None,
         pending.append(path)
         characters += len(path) + 3
         if characters >= 4096:
-            events = cli_events(
+            events = _run_cli(
                 cli, repository, "file", "info", "--revision", revision, "--", *pending,
-                offline=offline, auth=auth, fast_local=fast_local,
+                offline=offline, auth=auth, fast_local=fast_local, service_env=service_env,
+                remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=on_retry,
             )
             result.update((event["path"], event) for event in event_data(events, "fileInfo"))
             pending, characters = [], 0
     if pending:
-        events = cli_events(
+        events = _run_cli(
             cli, repository, "file", "info", "--revision", revision, "--", *pending,
-            offline=offline, auth=auth, fast_local=fast_local,
+            offline=offline, auth=auth, fast_local=fast_local, service_env=service_env,
+            remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=on_retry,
         )
         result.update((event["path"], event) for event in event_data(events, "fileInfo"))
     return result
@@ -272,8 +306,13 @@ def digest_batch(source, batch, pointers):
 
 
 def compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number,
-                  *, offline=True, auth=None, fast_local=False):
-    sync = cli_events(cli, repository, "revision", "sync", revision, offline=offline, auth=auth, fast_local=fast_local)
+                  *, offline=True, auth=None, fast_local=False, service_env=None,
+                  remote_retries=0, remote_retry_delay=1.0, on_retry=None):
+    sync = _run_cli(
+        cli, repository, "revision", "sync", revision,
+        offline=offline, auth=auth, fast_local=fast_local, service_env=service_env,
+        remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=on_retry,
+    )
     targets = event_data(sync, "revisionSyncTarget")
     if len(targets) != 1 or targets[0].get("targetRevision") != revision:
         report["errors"].append(f"Revision {number}: sync did not select the requested revision")
@@ -284,7 +323,11 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
     if missing or extra:
         report["errors"].append(f"Revision {number}: materialized paths differ")
     paths = sorted(path for path, blob in expected.items() if blob is not None and seen.get(path) == "file")
-    info = lore_file_info(cli, repository, revision, paths, offline=offline, auth=auth, fast_local=fast_local)
+    info = lore_file_info(
+        cli, repository, revision, paths,
+        offline=offline, auth=auth, fast_local=fast_local, service_env=service_env,
+        remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=on_retry,
+    )
     required = {expected[path].oid for path in paths if info.get(path, {}).get("mode") == expected[path].mode}
     git_digests.update(source_digests(source, sorted(required - git_digests.keys()), pointers))
     mismatched = []
@@ -311,7 +354,8 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
     return {"files_checked": len(paths), "missing_paths": missing, "extra_paths": extra, "mismatched_paths": sorted(mismatched)}
 
 
-def compare_mapping(report, actual, expected, pointers, excluded, signed, exclude):
+def compare_mapping(report, actual, expected, pointers, excluded, signed, exclude,
+                    *, source=None, output=None, archive_excluded=False):
     if pointers:
         expected["lfs"] = provenance(pointers)
         report["lfs_objects_checked"] = len(pointers)
@@ -323,11 +367,25 @@ def compare_mapping(report, actual, expected, pointers, excluded, signed, exclud
             report["errors"].append(f"Git commit {signed[0]} is signed. Pass --exclude-signatures as for migrate")
         expected["excluded_signatures"] = signed
         report["excluded_signatures"] = len(signed)
+    archive_info = actual.get("excluded_archive")
+    if archive_info is not None:
+        expected["excluded_archive"] = archive_info
     if actual != expected:
         report["errors"].append("Mapping differs from independently discovered history")
+    if (archive_excluded or archive_info is not None) and (excluded or signed):
+        if archive_info is None:
+            report["errors"].append("Expected excluded_archive in mapping.json when --archive-excluded is set")
+        else:
+            archive_errors = verify_excluded_archive(source, output, excluded, signed, archive_info)
+            if archive_errors:
+                report["errors"].extend(archive_errors)
+            else:
+                report["excluded_archive_verified"] = True
 
 
-def discover_revisions(cli, repository, expected_commits, tips, *, offline=True, remote=False, auth=None, fast_local=False):
+def discover_revisions(cli, repository, expected_commits, tips, *, offline=True, remote=False,
+                       auth=None, fast_local=False, service_env=None, remote_retries=0,
+                       remote_retry_delay=1.0, on_retry=None):
     """Find the persisted Git identities by following native Lore parent hashes."""
     pending = list(tips)
     by_hash = {}
@@ -337,7 +395,11 @@ def discover_revisions(cli, repository, expected_commits, tips, *, offline=True,
         if revision == ZERO_HASH or revision in by_hash:
             continue
         cmd = ("--remote", "revision", "info", revision) if remote else ("revision", "info", revision)
-        info = cli_events(cli, repository, *cmd, offline=offline, auth=auth, fast_local=fast_local)
+        info = _run_cli(
+            cli, repository, *cmd, offline=offline, auth=auth, fast_local=fast_local,
+            service_env=service_env, remote_retries=remote_retries, remote_retry_delay=remote_retry_delay,
+            on_retry=on_retry,
+        )
         (entry,) = event_data(info, "revisionInfo")
         records = event_data(info, "metadata")
         ids = [item["value"]["data"] for item in records if item["key"] == "git-commit"]
@@ -352,7 +414,8 @@ def discover_revisions(cli, repository, expected_commits, tips, *, offline=True,
 
 def verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info,
                                *, offline=True, remote=False, auth=None, fast_local=False,
-                               on_progress=None, stage="verify"):
+                               on_progress=None, stage="verify", service_env=None,
+                               remote_retries=0, remote_retry_delay=1.0, on_retry=None):
     git_digests = {}
     pointers = {}
     signed = []
@@ -373,11 +436,13 @@ def verify_committed_revisions(report, cli, repository, source, plan, hashes, by
             report, cli, repository, source, commit, entry, branch_info[plan.owners[commit]]["id"],
             (list(parents), lore_parents), number, signed, observed,
             offline=offline, remote=remote, auth=auth, fast_local=fast_local,
-            cached_details=details_map.get(commit),
+            cached_details=details_map.get(commit), service_env=service_env,
+            remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=on_retry,
         )
         files = compare_files(
             report, cli, repository, source, commit, revision, git_digests, pointers, number,
-            offline=offline, auth=auth, fast_local=fast_local,
+            offline=offline, auth=auth, fast_local=fast_local, service_env=service_env,
+            remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=on_retry,
         )
         report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
         done += 1
@@ -392,32 +457,34 @@ def verify_local_store(source, lore_dir, cli, plan, excluded, exclude, on_progre
     with TemporaryDirectory(prefix="git2lore-verify-local-") as temporary:
         repository = Path(temporary)
         copy_lore_store(lore_dir, repository)
-        _, branch_info = inspect_lore_state(cli, repository, fast_local=True)
-        expected_tips = expected_branch_tips(plan)
-        if branch_info.keys() != expected_tips.keys():
-            raise PreflightError("Lore branch names differ from the planned Git branches and internal lines")
-        try:
-            hashes, by_hash = discover_revisions(
-                cli, repository, plan.parents, (entry["latest"] for entry in branch_info.values()),
-                fast_local=True,
+        with lore_service_session(cli, enabled=len(plan.parents) >= SERVICE_THRESHOLD) as service_env:
+            _, branch_info = inspect_lore_state(cli, repository, fast_local=True, service_env=service_env)
+            expected_tips = expected_branch_tips(plan)
+            if branch_info.keys() != expected_tips.keys():
+                raise PreflightError("Lore branch names differ from the planned Git branches and internal lines")
+            try:
+                hashes, by_hash = discover_revisions(
+                    cli, repository, plan.parents, (entry["latest"] for entry in branch_info.values()),
+                    fast_local=True, service_env=service_env,
+                )
+            except ValueError as error:
+                raise PreflightError(str(error)) from error
+            if hashes.keys() != plan.parents.keys():
+                raise PreflightError("Lore branches do not reach the complete selected Git graph")
+            if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
+                raise PreflightError("A Lore branch tip differs from its expected Git commit")
+            pointers, signed = verify_committed_revisions(
+                report, cli, repository, source, plan, hashes, by_hash, branch_info,
+                fast_local=True, on_progress=on_progress, stage="pre-push-verify", service_env=service_env,
             )
-        except ValueError as error:
-            raise PreflightError(str(error)) from error
-        if hashes.keys() != plan.parents.keys():
-            raise PreflightError("Lore branches do not reach the complete selected Git graph")
-        if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
-            raise PreflightError("A Lore branch tip differs from its expected Git commit")
-        pointers, signed = verify_committed_revisions(
-            report, cli, repository, source, plan, hashes, by_hash, branch_info,
-            fast_local=True, on_progress=on_progress, stage="pre-push-verify",
-        )
         if report["errors"]:
             raise PreflightError(f"Local Lore store failed pre-push verification: {report['errors']}")
         return hashes, pointers, signed
 
 
 def verify_remote(source, selection, output, cli, remote_url, all_branches, excluded, exclude,
-                  remote_auth=None, on_progress=None):
+                  remote_auth=None, on_progress=None, remote_retries=DEFAULT_REMOTE_RETRIES,
+                  remote_retry_delay=DEFAULT_REMOTE_RETRY_DELAY, archive_excluded=False):
     _, _, normalized_remote = parse_remote_url(remote_url)
     if all_branches:
         plan = branch_plan(source, selection)
@@ -434,11 +501,27 @@ def verify_remote(source, selection, output, cli, remote_url, all_branches, excl
     if manifest_path.is_symlink() or manifest_path.is_junction():
         raise PreflightError(f"Refusing linked migration state: {manifest_path}")
     manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+
+    def report_retry(attempt, max_attempts, reason):
+        if on_progress is not None:
+            on_progress("retry", attempt, max_attempts, detail=f"attempt {attempt}/{max_attempts} ({reason})")
+
     with TemporaryDirectory(prefix="git2lore-verify-remote-") as temporary:
         clone_dir = Path(temporary) / "clone"
         try:
-            cli_events(cli, None, "clone", "--cache", normalized_remote, str(clone_dir), offline=False, auth=remote_auth)
-            branch_info = inspect_remote_branches(cli, clone_dir, auth=remote_auth)
+            def _clone_once(cur_auth):
+                if clone_dir.exists():
+                    shutil.rmtree(clone_dir)
+                cli_events(cli, None, "clone", "--cache", normalized_remote, str(clone_dir), offline=False, auth=cur_auth)
+                return cur_auth
+
+            active_auth = retry_remote(
+                _clone_once, auth=remote_auth, retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+            )
+            branch_info = inspect_remote_branches(
+                cli, clone_dir, auth=active_auth,
+                retries=remote_retries, delay=remote_retry_delay, on_retry=report_retry,
+            )
         except (PreflightError, RuntimeError) as error:
             report["errors"].append(str(error))
             return report
@@ -448,7 +531,8 @@ def verify_remote(source, selection, output, cli, remote_url, all_branches, excl
         try:
             hashes, by_hash = discover_revisions(
                 cli, clone_dir, plan.parents, (entry["latest"] for entry in branch_info.values()),
-                offline=False, remote=True, auth=remote_auth,
+                offline=False, remote=True, auth=active_auth,
+                remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=report_retry,
             )
         except (ValueError, RuntimeError) as error:
             report["errors"].append(str(error))
@@ -460,7 +544,8 @@ def verify_remote(source, selection, output, cli, remote_url, all_branches, excl
             report["errors"].append("A remote Lore branch tip differs from its expected Git commit")
         pointers, signed = verify_committed_revisions(
             report, cli, clone_dir, source, plan, hashes, by_hash, branch_info,
-            offline=False, remote=True, auth=remote_auth, on_progress=on_progress,
+            offline=False, remote=True, auth=active_auth, on_progress=on_progress,
+            remote_retries=remote_retries, remote_retry_delay=remote_retry_delay, on_retry=report_retry,
         )
         if all_branches:
             expected_mapping = graph_mapping(plan, hashes)
@@ -470,13 +555,16 @@ def verify_remote(source, selection, output, cli, remote_url, all_branches, excl
                 "revisions": [{"git": git, "lore": hashes[git]} for git in plan.parents],
             }
         expected_mapping["remote_url"] = normalized_remote
-        compare_mapping(report, manifest, expected_mapping, pointers, excluded, signed, exclude)
+        compare_mapping(
+            report, manifest, expected_mapping, pointers, excluded, signed, exclude,
+            source=source, output=output, archive_excluded=archive_excluded,
+        )
     if not report["errors"]:
         report["status"] = "pass"
     return report
 
 
-def verify_graph(source, selection, output, cli, excluded, exclude, on_progress=None):
+def verify_graph(source, selection, output, cli, excluded, exclude, on_progress=None, archive_excluded=False):
     plan = branch_plan(source, selection)
     record_detached_heads(source, plan.parents, excluded, exclude)
     report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
@@ -488,39 +576,49 @@ def verify_graph(source, selection, output, cli, excluded, exclude, on_progress=
         repository = Path(temporary)
         try:
             copy_lore_store(output / "lore", repository)
-            _, branch_info = inspect_lore_state(cli, repository, fast_local=True)
         except PreflightError as error:
             report["errors"].append(str(error))
             return report
-        expected_tips = expected_branch_tips(plan)
-        if branch_info.keys() != expected_tips.keys():
-            report["errors"].append("Lore branch names differ from the planned Git branches and internal lines")
-            return report
-        try:
-            hashes, by_hash = discover_revisions(
-                cli, repository, plan.parents, (entry["latest"] for entry in branch_info.values()),
-                fast_local=True,
+        with lore_service_session(cli, enabled=len(plan.parents) >= SERVICE_THRESHOLD) as service_env:
+            try:
+                _, branch_info = inspect_lore_state(cli, repository, fast_local=True, service_env=service_env)
+            except PreflightError as error:
+                report["errors"].append(str(error))
+                return report
+            expected_tips = expected_branch_tips(plan)
+            if branch_info.keys() != expected_tips.keys():
+                report["errors"].append("Lore branch names differ from the planned Git branches and internal lines")
+                return report
+            try:
+                hashes, by_hash = discover_revisions(
+                    cli, repository, plan.parents, (entry["latest"] for entry in branch_info.values()),
+                    fast_local=True, service_env=service_env,
+                )
+            except ValueError as error:
+                report["errors"].append(str(error))
+                return report
+            if hashes.keys() != plan.parents.keys():
+                report["errors"].append("Lore branches do not reach the complete selected Git graph")
+                return report
+            if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
+                report["errors"].append("A Lore branch tip differs from its expected Git commit")
+            pointers, signed = verify_committed_revisions(
+                report, cli, repository, source, plan, hashes, by_hash, branch_info,
+                fast_local=True, on_progress=on_progress, service_env=service_env,
             )
-        except ValueError as error:
-            report["errors"].append(str(error))
-            return report
-        if hashes.keys() != plan.parents.keys():
-            report["errors"].append("Lore branches do not reach the complete selected Git graph")
-            return report
-        if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
-            report["errors"].append("A Lore branch tip differs from its expected Git commit")
-        pointers, signed = verify_committed_revisions(
-            report, cli, repository, source, plan, hashes, by_hash, branch_info,
-            fast_local=True, on_progress=on_progress,
-        )
-        compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers, excluded, signed, exclude)
+            compare_mapping(
+                report, manifest, graph_mapping(plan, hashes), pointers, excluded, signed, exclude,
+                source=source, output=output, archive_excluded=archive_excluded,
+            )
     if not report["errors"]:
         report["status"] = "pass"
     return report
 
 
 def verify(source, selection, output, cli, all_branches=False, exclude=frozenset(),
-           remote_url=None, remote_auth=None, on_progress=None):
+           remote_url=None, remote_auth=None, on_progress=None,
+           remote_retries=DEFAULT_REMOTE_RETRIES, remote_retry_delay=DEFAULT_REMOTE_RETRY_DELAY,
+           archive_excluded=False):
     require_cli_version(cli)
     tip = resolve_tip(source, selection)
     excluded = excluded_refs(source, exclude)
@@ -529,9 +627,14 @@ def verify(source, selection, output, cli, all_branches=False, exclude=frozenset
         return verify_remote(
             source, selection, output, cli, remote_url, all_branches, excluded, exclude,
             remote_auth=remote_auth, on_progress=on_progress,
+            remote_retries=remote_retries, remote_retry_delay=remote_retry_delay,
+            archive_excluded=archive_excluded,
         )
     if all_branches:
-        return verify_graph(source, selection, output, cli, excluded, exclude, on_progress=on_progress)
+        return verify_graph(
+            source, selection, output, cli, excluded, exclude,
+            on_progress=on_progress, archive_excluded=archive_excluded,
+        )
     commits = linear_history(source, tip)
     record_detached_heads(source, set(commits), excluded, exclude)
     manifest_path = output / "mapping.json"
@@ -544,46 +647,60 @@ def verify(source, selection, output, cli, all_branches=False, exclude=frozenset
         repository = Path(temporary)
         try:
             copy_lore_store(output / "lore", repository)
-            _, branches = inspect_lore_state(cli, repository, fast_local=True)
         except PreflightError as error:
             report["errors"].append(str(error))
             return report
-        if branches.keys() != {"main"}:
-            report["errors"].append("Lore branch names differ from the expected linear main branch")
-            return report
-        (branch,) = event_data(cli_events(cli, repository, "branch", "info", "main", fast_local=True), "branchInfo")
-        history = cli_events(cli, repository, "revision", "history", str(len(commits) + 1), "--branch", "main", fast_local=True)
-        entries = event_data(history, "revisionHistoryEntry")[::-1]
-        hashes = [entry["revision"] for entry in entries]
-        if not hashes or branch["latest"] != hashes[-1] or len(hashes) != len(commits) or len(set(hashes)) != len(hashes):
-            report["errors"].append("Lore branch tip or history length differs from the selected Git history")
-            return report
+        with lore_service_session(cli, enabled=len(commits) >= SERVICE_THRESHOLD) as service_env:
+            try:
+                _, branches = inspect_lore_state(cli, repository, fast_local=True, service_env=service_env)
+            except PreflightError as error:
+                report["errors"].append(str(error))
+                return report
+            if branches.keys() != {"main"}:
+                report["errors"].append("Lore branch names differ from the expected linear main branch")
+                return report
+            (branch,) = event_data(
+                cli_events(cli, repository, "branch", "info", "main", fast_local=True, service_env=service_env),
+                "branchInfo",
+            )
+            history = cli_events(
+                cli, repository, "revision", "history", str(len(commits) + 1), "--branch", "main",
+                fast_local=True, service_env=service_env,
+            )
+            entries = event_data(history, "revisionHistoryEntry")[::-1]
+            hashes = [entry["revision"] for entry in entries]
+            if not hashes or branch["latest"] != hashes[-1] or len(hashes) != len(commits) or len(set(hashes)) != len(hashes):
+                report["errors"].append("Lore branch tip or history length differs from the selected Git history")
+                return report
 
-        expected = {
-            "format": 1, "tip": tip,
-            "revisions": [{"git": git, "lore": lore} for git, lore in zip(commits, hashes, strict=True)],
-        }
-        details_map = batch_git_details(source, commits)
-        git_digests = {}
-        pointers = {}
-        signed = []
-        total = len(commits)
-        for index, (commit, entry) in enumerate(zip(commits, entries, strict=True)):
-            number = index + 1
-            revision = entry["revision"]
-            parents = (commits[max(0, index - 1):index], [hashes[index - 1] if index else ZERO_HASH, ZERO_HASH])
-            metadata = compare_metadata(
-                report, cli, repository, source, commit, entry, branch["id"], parents, number, signed,
-                fast_local=True, cached_details=details_map.get(commit),
+            expected = {
+                "format": 1, "tip": tip,
+                "revisions": [{"git": git, "lore": lore} for git, lore in zip(commits, hashes, strict=True)],
+            }
+            details_map = batch_git_details(source, commits)
+            git_digests = {}
+            pointers = {}
+            signed = []
+            total = len(commits)
+            for index, (commit, entry) in enumerate(zip(commits, entries, strict=True)):
+                number = index + 1
+                revision = entry["revision"]
+                parents = (commits[max(0, index - 1):index], [hashes[index - 1] if index else ZERO_HASH, ZERO_HASH])
+                metadata = compare_metadata(
+                    report, cli, repository, source, commit, entry, branch["id"], parents, number, signed,
+                    fast_local=True, cached_details=details_map.get(commit), service_env=service_env,
+                )
+                files = compare_files(
+                    report, cli, repository, source, commit, revision, git_digests, pointers, number,
+                    fast_local=True, service_env=service_env,
+                )
+                report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
+                if on_progress is not None:
+                    on_progress("verify", number, total)
+            compare_mapping(
+                report, manifest, expected, pointers, excluded, signed, exclude,
+                source=source, output=output, archive_excluded=archive_excluded,
             )
-            files = compare_files(
-                report, cli, repository, source, commit, revision, git_digests, pointers, number,
-                fast_local=True,
-            )
-            report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
-            if on_progress is not None:
-                on_progress("verify", number, total)
-        compare_mapping(report, manifest, expected, pointers, excluded, signed, exclude)
 
     if not report["errors"]:
         report["status"] = "pass"

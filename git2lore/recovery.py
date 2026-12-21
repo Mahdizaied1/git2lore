@@ -8,7 +8,7 @@ from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 
 from .lfs import provenance
-from .lore_cli import LORE_BUILD, require_cli_version
+from .lore_cli import LORE_BUILD, lore_service_session, require_cli_version
 from .preflight import PreflightError
 from .remote import configured_remote_url, parse_remote_url
 from .verify import (
@@ -60,7 +60,7 @@ def write_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def saved_plan(plan, all_branches, pointers, excluded, signed, remote_url=None):
+def saved_plan(plan, all_branches, pointers, excluded, signed, remote_url=None, archive_excluded=False):
     record = {
         "format": 1, "lore_build": LORE_BUILD, "all_branches": all_branches, "tip": plan.tip,
         "branches": plan.branches, "commits": list(plan.parents), "lfs": provenance(pointers),
@@ -71,6 +71,8 @@ def saved_plan(plan, all_branches, pointers, excluded, signed, remote_url=None):
         record["excluded_signatures"] = signed
     if remote_url is not None:
         record["remote_url"] = remote_url
+    if archive_excluded:
+        record["archive_excluded"] = True
     return record
 
 
@@ -116,13 +118,18 @@ def recover(source, destination, cli, plan, remote_url=None):
     with TemporaryDirectory(prefix="git2lore-resume-") as temporary:
         repository = Path(temporary)
         copy_lore_store(lore, repository)
-        repo_id, branches = inspect_lore_state(cli, repository, fast_local=True)
-        hashes, entries = discover_revisions(
-            cli, repository, plan.parents, (entry["latest"] for entry in branches.values()), fast_local=True,
-        )
-        check_branch_progress(plan, hashes, branches)
-        report = {"errors": [], "revisions": []}
-        verify_committed_revisions(report, cli, repository, source, plan, hashes, entries, branches, fast_local=True)
-        if report["errors"]:
-            raise PreflightError(f"Persisted Lore revisions failed resume verification: {report['errors']}")
-        return Progress(repo_id, hashes, branches)
+        with lore_service_session(cli, enabled=len(plan.parents) >= 8) as service_env:
+            repo_id, branches = inspect_lore_state(cli, repository, fast_local=True, service_env=service_env)
+            hashes, entries = discover_revisions(
+                cli, repository, plan.parents, (entry["latest"] for entry in branches.values()),
+                fast_local=True, service_env=service_env,
+            )
+            check_branch_progress(plan, hashes, branches)
+            report = {"errors": [], "revisions": []}
+            verify_committed_revisions(
+                report, cli, repository, source, plan, hashes, entries, branches,
+                fast_local=True, service_env=service_env,
+            )
+            if report["errors"]:
+                raise PreflightError(f"Persisted Lore revisions failed resume verification: {report['errors']}")
+            return Progress(repo_id, hashes, branches)
