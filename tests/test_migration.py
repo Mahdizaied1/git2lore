@@ -424,13 +424,15 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: gi
         for flags in ((), ("--all-branches",)):
             rejected = self.command("migrate", *flags)
             self.assertEqual(rejected.returncode, 1, rejected.stderr)
-            self.assertIn(f"detached HEAD {detached} is outside the selected history", rejected.stderr)
+            self.assertIn("--exclude-other-refs", rejected.stderr)
             self.assertFalse(self.output.exists())
 
         flags = ("--all-branches", "--exclude-other-refs")
         result = self.command("migrate", *flags)
         self.assertEqual(result.returncode, 0, result.stderr)
-        self.assertEqual(json.loads(result.stdout)["excluded_refs"], {"detached HEAD": detached})
+        excluded = json.loads(result.stdout)["excluded_refs"]
+        self.assertEqual(excluded["detached HEAD"], detached)
+        self.assertIn(f"worktree/{worktree.name.replace(' ', '-')}/ORIG_HEAD", excluded)
         report = self.command("verify", "--lore", LORE_CLI, *flags)
         self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
         self.assertEqual((directory_fingerprint(self.source), directory_fingerprint(worktree)), before)

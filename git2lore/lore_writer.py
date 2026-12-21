@@ -239,7 +239,7 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
     ]
 
     # Pre-upload uncached small in-memory blobs in batches when blob caching is active.
-    pending_payloads = {}
+    # Upload Path-backed (>8 MiB) payloads immediately because read_payload may reuse one staging file.
     if blob_cache is not None:
         to_upload = []
         seen_oids = set()
@@ -253,7 +253,7 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
             seen_oids.add(oid)
             raw = read_payload(payload)
             if isinstance(raw, Path):
-                pending_payloads[oid] = raw
+                blob_cache[oid] = store_blob(settings, store, repository_id, raw)
             elif not raw:
                 blob_cache[oid] = (0, LoreAddress())
             else:
@@ -268,10 +268,7 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
         oid = getattr(payload, "oid", None)
         if blob_cache is not None and oid is not None and oid in blob_cache:
             return blob_cache[oid]
-        raw = pending_payloads.pop(oid, None) if oid is not None else None
-        if raw is None:
-            raw = read_payload(payload)
-        size, address = store_blob(settings, store, repository_id, raw)
+        size, address = store_blob(settings, store, repository_id, read_payload(payload))
         if blob_cache is not None and oid is not None:
             blob_cache[oid] = (size, address)
         return size, address
