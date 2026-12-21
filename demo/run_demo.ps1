@@ -43,7 +43,7 @@ function Log-Command([string]$Label, [scriptblock]$Action) {
     $prev = $ErrorActionPreference
     $ErrorActionPreference = "Continue"
     try {
-        $out = & $Action 2>&1 | ForEach-Object { "$_" }
+        $out = & $Action 2>&1 | ForEach-Object { "$_" } | Where-Object { $_ -ne "System.Management.Automation.RemoteException" }
         $code = $LASTEXITCODE
     } finally {
         $ErrorActionPreference = $prev
@@ -101,22 +101,22 @@ $null = Log-Command "5. Inspect original Git history" {
     git -C $SourceRepo log --graph --decorate --oneline --all
 }
 
-$null = Log-Command "6a. Preflight without exclusions (expected refusal for non-native tag v0.2.0)" {
+$null = Log-Command "6a. Preflight without exclusions (expected refusal for tag v0.2.0 and ORIG_HEAD)" {
     & $G2L preflight --source $SourceRepo --tip main --all-branches
 }
 
-$r = Log-Command "6b. Preflight with --all-branches --exclude-tags" {
-    & $G2L preflight --source $SourceRepo --tip main --all-branches --exclude-tags
+$r = Log-Command "6b. Preflight with --all-branches --exclude-tags --exclude-other-refs" {
+    & $G2L preflight --source $SourceRepo --tip main --all-branches --exclude-tags --exclude-other-refs
 }
-if ($r.Code -ne 0) { throw "Preflight with --exclude-tags failed" }
+if ($r.Code -ne 0) { throw "Preflight with exclusions failed" }
 
 $r = Log-Command "7. Migrate to offline Lore repository with lossless excluded-archive sidecar" {
-    & $G2L migrate --source $SourceRepo --tip main --output $OutDir --all-branches --exclude-tags --archive-excluded --progress
+    & $G2L migrate --source $SourceRepo --tip main --output $OutDir --all-branches --exclude-tags --exclude-other-refs --archive-excluded --progress
 }
 if ($r.Code -ne 0) { throw "Migration failed" }
 
 $r = Log-Command "8. Independent verification via git2lore verify" {
-    & $G2L verify --source $SourceRepo --tip main --output $OutDir --lore $LoreCli --all-branches --exclude-tags --archive-excluded --progress
+    & $G2L verify --source $SourceRepo --tip main --output $OutDir --lore $LoreCli --all-branches --exclude-tags --exclude-other-refs --archive-excluded --progress
 }
 if ($r.Code -ne 0) { throw "Verification failed" }
 if ($VerifyReportPath) {

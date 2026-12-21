@@ -1,0 +1,365 @@
+git2lore Starfield Dodger Demo (Ubuntu Bash)
+Platform: Linux 6.18.58.1-microsoft-standard-WSL2 x86_64
+
+=== 1. Create clean Python 3.12 venv ===
+
+
+=== 2. Install release wheel with lore extra ===
+git2lore 0.1.0a1
+
+=== 3. Download pinned Lore CLI via git2lore fetch-lore (SHA-256 verified) ===
+<DEMO_WORKDIR>/bin/lore
+lore 0.16.0+3224
+
+=== 4. Create Starfield Dodger Git repository and run pre-migration self-test ===
+Created Starfield Dodger demo Git repository at <DEMO_WORKDIR>/starfield-git
+Starfield Dodger v0.2.0 self-test OK (ticks=40, score=50, lives=2, audio=True, shields=0)
+Source Git SHA-256 fingerprint (before): ee519adb3a554695a0b19d090ed05fdda7b8584a8dacfb4484336c92da9263f4
+
+=== 5. Inspect original Git history ===
+* 9f03206 (HEAD -> main, tag: v0.2.0, release/v0.2) Prepare Starfield Dodger v0.2.0 release assets
+*   03458a2 Merge feature/audio into main
+|\  
+| * b2b2d7d (feature/audio) Add procedural thruster WAV and enable audio flag
+* | f1ac69e Remove old notes and normalize ship sprite filename case
+|/  
+* af3695d Track high-res nebula and starfield atlas with Git LFS
+* 7bb4a5e Initial Starfield Dodger v0.1.0 scaffold
+
+=== 6a. Preflight without exclusions (expected refusal for tag v0.2.0 and ORIG_HEAD) ===
+git2lore: Preflight found 2 issues:
+  1. Lore cannot represent Git tags; found 1 such as refs/tags/v0.2.0. Pass --exclude-tags to migrate without them and record them in plan.json and mapping.json
+  2. Git has refs outside local branches; found 1 such as ORIG_HEAD. Pass --exclude-other-refs to migrate without them and record them in plan.json and mapping.json
+Suggested flags: --exclude-tags --exclude-other-refs
+
+=== 6b. Preflight with --all-branches --exclude-tags --exclude-other-refs ===
+{
+  "tip": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+  "branches": {
+    "feature/audio": "b2b2d7d84bdfd2d2064137f63c2a9f4515cb4490",
+    "main": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+    "release/v0.2": "9f032068548ec40fa2af7f266dc9b873abefd63c"
+  },
+  "commits": [
+    "7bb4a5e936729a28770aeca522562339e98efefc",
+    "af3695d2adf16ede7edc032adef4fe6db6ee5afd",
+    "f1ac69e67d026ccda4d7b8f173051cf5f7560c37",
+    "b2b2d7d84bdfd2d2064137f63c2a9f4515cb4490",
+    "03458a28d855dafc68167db58deaa8603ec47e4d",
+    "9f032068548ec40fa2af7f266dc9b873abefd63c"
+  ],
+  "lfs": {
+    "079761e7a86718478f76489d414cf84d3df1a06f": {
+      "version": "https://git-lfs.github.com/spec/v1",
+      "sha256": "7a923ab4c405eeba2006c3830511bf9d0b31c580969d27a77df600788e0638dc",
+      "size": 1572864
+    },
+    "ac077f1142a035fa99c89b7068d182c077a076ab": {
+      "version": "https://git-lfs.github.com/spec/v1",
+      "sha256": "bb3fa02af68a48c6cfd65651fb949ae0162a2d0a6e4d2695088febb332145045",
+      "size": 33813
+    },
+    "df48f4ec90de28efd06a5ce1e6aee04edf99b863": {
+      "version": "https://git-lfs.github.com/spec/v1",
+      "sha256": "78f362f48d4b057abc318ea442c768463601e403bb1af2b47f0b176fbead5eb9",
+      "size": 1572864
+    }
+  },
+  "excluded_refs": {
+    "ORIG_HEAD": "f1ac69e67d026ccda4d7b8f173051cf5f7560c37",
+    "refs/tags/v0.2.0": "4ff99695fa686f5d1dbd20cc3a4b328ea71e1679"
+  }
+}
+
+=== 7. Migrate to offline Lore repository with lossless excluded-archive sidecar ===
+[git2lore] preflight: 6 commits, 3 branches, 3 LFS objects, 2 excluded refs, 0 excluded signatures
+[git2lore] migrate: 1/6 (16%)
+[git2lore] migrate: 6/6 (100%)
+[git2lore] archive: wrote lossless non-native excluded-archive/
+{
+  "format": 2,
+  "tip": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+  "branches": {
+    "feature/audio": {
+      "git": "b2b2d7d84bdfd2d2064137f63c2a9f4515cb4490",
+      "lore": "0c4e325d88c7f5294e4401a835c9abdcd792a25bebbc46e066d7f2e048c6aad9"
+    },
+    "main": {
+      "git": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+      "lore": "2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a"
+    },
+    "release/v0.2": {
+      "git": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+      "lore": "2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a"
+    }
+  },
+  "revisions": [
+    {
+      "git": "7bb4a5e936729a28770aeca522562339e98efefc",
+      "lore": "56405b6208a54d29905e46f2a054387e03b6f59d3593bb78423a5e9992a76b28",
+      "branch": "main"
+    },
+    {
+      "git": "af3695d2adf16ede7edc032adef4fe6db6ee5afd",
+      "lore": "014a2f464c13e5d56ce29a998b15878a67ea289112cfdcf8a10bb52ed8a6e1a9",
+      "branch": "main"
+    },
+    {
+      "git": "f1ac69e67d026ccda4d7b8f173051cf5f7560c37",
+      "lore": "b49f7fd808b7c070ca2eb9898f6f964505dcd9d567c3be465af87b67b8fc6f36",
+      "branch": "main"
+    },
+    {
+      "git": "b2b2d7d84bdfd2d2064137f63c2a9f4515cb4490",
+      "lore": "0c4e325d88c7f5294e4401a835c9abdcd792a25bebbc46e066d7f2e048c6aad9",
+      "branch": "feature/audio"
+    },
+    {
+      "git": "03458a28d855dafc68167db58deaa8603ec47e4d",
+      "lore": "39daa86978a08a585b0f4632af8c76cd14cdb4321ae2308e4f6660bf8952422e",
+      "branch": "main"
+    },
+    {
+      "git": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+      "lore": "2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a",
+      "branch": "main"
+    }
+  ],
+  "lfs": {
+    "079761e7a86718478f76489d414cf84d3df1a06f": {
+      "version": "https://git-lfs.github.com/spec/v1",
+      "sha256": "7a923ab4c405eeba2006c3830511bf9d0b31c580969d27a77df600788e0638dc",
+      "size": 1572864
+    },
+    "ac077f1142a035fa99c89b7068d182c077a076ab": {
+      "version": "https://git-lfs.github.com/spec/v1",
+      "sha256": "bb3fa02af68a48c6cfd65651fb949ae0162a2d0a6e4d2695088febb332145045",
+      "size": 33813
+    },
+    "df48f4ec90de28efd06a5ce1e6aee04edf99b863": {
+      "version": "https://git-lfs.github.com/spec/v1",
+      "sha256": "78f362f48d4b057abc318ea442c768463601e403bb1af2b47f0b176fbead5eb9",
+      "size": 1572864
+    }
+  },
+  "excluded_refs": {
+    "ORIG_HEAD": "f1ac69e67d026ccda4d7b8f173051cf5f7560c37",
+    "refs/tags/v0.2.0": "4ff99695fa686f5d1dbd20cc3a4b328ea71e1679"
+  },
+  "excluded_archive": {
+    "path": "excluded-archive",
+    "manifest_sha256": "6818119f4ea05b80c1e6dba2c966f81a911a39ac2c7f04adcdfd20f2e6fe0d29",
+    "native_lore_history": false
+  }
+}
+
+=== 8. Independent verification via git2lore verify ===
+[git2lore] verify: 1/6 (16%)
+[git2lore] verify: 6/6 (100%)
+{
+  "status": "pass",
+  "tip": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+  "lore_cli_build": "0.16.0+3224",
+  "errors": [],
+  "revisions": [
+    {
+      "git": "7bb4a5e936729a28770aeca522562339e98efefc",
+      "lore": "56405b6208a54d29905e46f2a054387e03b6f59d3593bb78423a5e9992a76b28",
+      "metadata_mismatches": [],
+      "files_checked": 6,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "af3695d2adf16ede7edc032adef4fe6db6ee5afd",
+      "lore": "014a2f464c13e5d56ce29a998b15878a67ea289112cfdcf8a10bb52ed8a6e1a9",
+      "metadata_mismatches": [],
+      "files_checked": 9,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "f1ac69e67d026ccda4d7b8f173051cf5f7560c37",
+      "lore": "b49f7fd808b7c070ca2eb9898f6f964505dcd9d567c3be465af87b67b8fc6f36",
+      "metadata_mismatches": [],
+      "files_checked": 8,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "b2b2d7d84bdfd2d2064137f63c2a9f4515cb4490",
+      "lore": "0c4e325d88c7f5294e4401a835c9abdcd792a25bebbc46e066d7f2e048c6aad9",
+      "metadata_mismatches": [],
+      "files_checked": 10,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "03458a28d855dafc68167db58deaa8603ec47e4d",
+      "lore": "39daa86978a08a585b0f4632af8c76cd14cdb4321ae2308e4f6660bf8952422e",
+      "metadata_mismatches": [],
+      "files_checked": 9,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "9f032068548ec40fa2af7f266dc9b873abefd63c",
+      "lore": "2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a",
+      "metadata_mismatches": [],
+      "files_checked": 9,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    }
+  ],
+  "lfs_objects_checked": 3,
+  "excluded_refs": 2,
+  "excluded_archive_verified": true
+}
+
+=== 9. Inspect native Lore branches and history ===
+Local branches:
+* main
+  release/v0.2
+  feature/audio
+Revision  : 5
+Signature : 2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Prepare Starfield Dodger v0.2.0 release assets
+Date      : Tue, 6 Oct 2026 16:20:00 +0000
+Creator   : Alex Rivera <alex@example.invalid>
+Committer : Alex Rivera <alex@example.invalid>
+git-commit: 9f032068548ec40fa2af7f266dc9b873abefd63c
+git-author: Alex Rivera <alex@example.invalid> 1791303600 +0200
+git-committer: Alex Rivera <alex@example.invalid> 1791303600 +0200
+
+Revision  : 4
+Signature : 39daa86978a08a585b0f4632af8c76cd14cdb4321ae2308e4f6660bf8952422e
+Merge     : 0c4e325d88c7f5294e4401a835c9abdcd792a25bebbc46e066d7f2e048c6aad9
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Merge feature/audio into main
+Date      : Mon, 5 Oct 2026 14:00:00 +0000
+Creator   : Maya Chen <maya@example.invalid>
+Committer : Maya Chen <maya@example.invalid>
+git-commit: 03458a28d855dafc68167db58deaa8603ec47e4d
+git-author: Maya Chen <maya@example.invalid> 1791208800 -0400
+git-committer: Maya Chen <maya@example.invalid> 1791208800 -0400
+
+Revision  : 3
+Signature : b49f7fd808b7c070ca2eb9898f6f964505dcd9d567c3be465af87b67b8fc6f36
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Remove old notes and normalize ship sprite filename case
+Date      : Sun, 4 Oct 2026 14:45:00 +0000
+Creator   : Alex Rivera <alex@example.invalid>
+Committer : Alex Rivera <alex@example.invalid>
+git-commit: f1ac69e67d026ccda4d7b8f173051cf5f7560c37
+git-author: Alex Rivera <alex@example.invalid> 1791125100 +0200
+git-committer: Alex Rivera <alex@example.invalid> 1791125100 +0200
+
+Revision  : 2
+Signature : 014a2f464c13e5d56ce29a998b15878a67ea289112cfdcf8a10bb52ed8a6e1a9
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Track high-res nebula and starfield atlas with Git LFS
+Date      : Fri, 2 Oct 2026 18:30:00 +0000
+Creator   : Maya Chen <maya@example.invalid>
+Committer : Maya Chen <maya@example.invalid>
+git-commit: af3695d2adf16ede7edc032adef4fe6db6ee5afd
+git-author: Maya Chen <maya@example.invalid> 1790965800 -0400
+git-committer: Maya Chen <maya@example.invalid> 1790965800 -0400
+
+Revision  : 1
+Signature : 56405b6208a54d29905e46f2a054387e03b6f59d3593bb78423a5e9992a76b28
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Initial Starfield Dodger v0.1.0 scaffold
+Date      : Thu, 1 Oct 2026 07:00:00 +0000
+Creator   : Alex Rivera <alex@example.invalid>
+Committer : Alex Rivera <alex@example.invalid>
+git-commit: 7bb4a5e936729a28770aeca522562339e98efefc
+git-author: Alex Rivera <alex@example.invalid> 1790838000 +0200
+git-committer: Alex Rivera <alex@example.invalid> 1790838000 +0200
+
+=== 10. Source immutability check ===
+Source Git SHA-256 fingerprint (after):  ee519adb3a554695a0b19d090ed05fdda7b8584a8dacfb4484336c92da9263f4
+UNCHANGED: source Git repository is byte-identical before and after migration.
+
+=== 11. Continue native development in a disposable copy of the Lore repository ===
+On branch main revision 0 -> 0000000000000000000000000000000000000000000000000000000000000000
+Synchronizing to local revision 5 -> 2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a
+Calculating deltas from filesystem -> 5
+
+Starfield Dodger v0.2.0 self-test OK (ticks=40, score=50, lives=2, audio=True, shields=0)
+Applied v0.3.0 energy shield feature inside <DEMO_WORKDIR>/starfield-lore-work
+Starfield Dodger v0.3.0 self-test OK (ticks=40, score=50, lives=2, audio=True, shields=2)
+Staging file system changes
+Staging 2 files (1 modified, 1 added, 0 deleted, 0 moved)
+Staged repository state b015072ed590d73b541154df533e45365a872ced2c9c4a81540d6d9921b1e246
+Fragmenting files and updating tree hashes
+Committing staged changes
+Committed 2/2 directories, 2/2 files, 4.81 KiB/4.81 KiB (2 modified, 0 deleted)
+Stored history for 4 nodes
+Repository: 01a29b09f5797632964cb297ea3933d0
+Revision  : 6
+Signature : f87ee0e20c05c1639abcf86cd67927adf5ef36a1af1e9cfa440d776d49b30d9e
+Parent    : 2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+Date      : Mon, 21 Dec 2026 23:57:34 +0000
+    Enable energy shields for v0.3.0
+Commit succeeded
+
+Revision  : 6
+Signature : f87ee0e20c05c1639abcf86cd67927adf5ef36a1af1e9cfa440d776d49b30d9e
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+Date      : Mon, 21 Dec 2026 23:57:34 +0000
+    Enable energy shields for v0.3.0
+
+Revision  : 5
+Signature : 2658210063116b13bc3675828f7722bbd4e4b8420e9c40c2cf18b46324a9ef3a
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Prepare Starfield Dodger v0.2.0 release assets
+Date      : Tue, 6 Oct 2026 16:20:00 +0000
+Creator   : Alex Rivera <alex@example.invalid>
+Committer : Alex Rivera <alex@example.invalid>
+git-commit: 9f032068548ec40fa2af7f266dc9b873abefd63c
+git-author: Alex Rivera <alex@example.invalid> 1791303600 +0200
+git-committer: Alex Rivera <alex@example.invalid> 1791303600 +0200
+
+Revision  : 4
+Signature : 39daa86978a08a585b0f4632af8c76cd14cdb4321ae2308e4f6660bf8952422e
+Merge     : 0c4e325d88c7f5294e4401a835c9abdcd792a25bebbc46e066d7f2e048c6aad9
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Merge feature/audio into main
+Date      : Mon, 5 Oct 2026 14:00:00 +0000
+Creator   : Maya Chen <maya@example.invalid>
+Committer : Maya Chen <maya@example.invalid>
+git-commit: 03458a28d855dafc68167db58deaa8603ec47e4d
+git-author: Maya Chen <maya@example.invalid> 1791208800 -0400
+git-committer: Maya Chen <maya@example.invalid> 1791208800 -0400
+
+Revision  : 3
+Signature : b49f7fd808b7c070ca2eb9898f6f964505dcd9d567c3be465af87b67b8fc6f36
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Remove old notes and normalize ship sprite filename case
+Date      : Sun, 4 Oct 2026 14:45:00 +0000
+Creator   : Alex Rivera <alex@example.invalid>
+Committer : Alex Rivera <alex@example.invalid>
+git-commit: f1ac69e67d026ccda4d7b8f173051cf5f7560c37
+git-author: Alex Rivera <alex@example.invalid> 1791125100 +0200
+git-committer: Alex Rivera <alex@example.invalid> 1791125100 +0200
+
+Revision  : 2
+Signature : 014a2f464c13e5d56ce29a998b15878a67ea289112cfdcf8a10bb52ed8a6e1a9
+Branch    : e726318bbc3fd75ac8733a7e030cc35b
+    Track high-res nebula and starfield atlas with Git LFS
+Date      : Fri, 2 Oct 2026 18:30:00 +0000
+Creator   : Maya Chen <maya@example.invalid>
+Committer : Maya Chen <maya@example.invalid>
+git-commit: af3695d2adf16ede7edc032adef4fe6db6ee5afd
+git-author: Maya Chen <maya@example.invalid> 1790965800 -0400
+git-committer: Maya Chen <maya@example.invalid> 1790965800 -0400
+
+DEMO RESULT: PASS

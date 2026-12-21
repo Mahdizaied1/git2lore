@@ -1,0 +1,65 @@
+﻿{
+  "status": "pass",
+  "tip": "80ca7e21fba895fb3986af9eab6bbcd5da715c9b",
+  "lore_cli_build": "0.16.0+3224",
+  "errors": [],
+  "revisions": [
+    {
+      "git": "e3e198b8c613e34b0bb385a8bc9988f96aad52b4",
+      "lore": "68812880fc4ee3764853e2f007ae5a857a08b9a55fe27c620e610133ffc21955",
+      "metadata_mismatches": [],
+      "files_checked": 6,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "6e92d14dfdbf0c4c42bbb6a1be8925dd137a914d",
+      "lore": "a8f80ffb715480924ca08d324a660e6097b9aa7711810b12a40254ee14b63729",
+      "metadata_mismatches": [],
+      "files_checked": 9,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "8a7d469558fce67bdb1f12db5b7273a4a4d62cad",
+      "lore": "278ff2bf656567f84e9bbc9a6612220d5283035ac7f08bb98511bd88d469e8f2",
+      "metadata_mismatches": [],
+      "files_checked": 8,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "f63bb572f6cf4da9ef5a823cc5f473e54b247c0e",
+      "lore": "1e009a17d039ee41c479ce40e21325e61e31997eaebaca7723de02d1467c442d",
+      "metadata_mismatches": [],
+      "files_checked": 10,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "d64e0658aefb52128f805f0843a97c0339bb2a12",
+      "lore": "3317c6acc960a6dbd280b652a15af75a52f89b112569d98f0125c0d4bd2f4ced",
+      "metadata_mismatches": [],
+      "files_checked": 9,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    },
+    {
+      "git": "80ca7e21fba895fb3986af9eab6bbcd5da715c9b",
+      "lore": "49f1ddfe5a4a30314be8356390aa73db2829b29e77415632c269af4bfac2345d",
+      "metadata_mismatches": [],
+      "files_checked": 9,
+      "missing_paths": [],
+      "extra_paths": [],
+      "mismatched_paths": []
+    }
+  ],
+  "lfs_objects_checked": 3,
+  "excluded_refs": 2,
+  "excluded_archive_verified": true
+}

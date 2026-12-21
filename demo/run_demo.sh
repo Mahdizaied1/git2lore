@@ -41,7 +41,7 @@ LORE_WORK="$WORKDIR/starfield-lore-work"
 LORE_CLI="$WORKDIR/bin/lore"
 
 sanitize() {
-  python3 - "$WORKDIR" "$WHEEL" "${HOME:-}" "${USER:-}" <<'PY'
+  python3 -c '
 import sys
 wd, wh, home, user = sys.argv[1:5]
 for line in sys.stdin:
@@ -51,7 +51,7 @@ for line in sys.stdin:
     if user and user not in ("root", "user"):
         line = line.replace(user, "<USER>")
     sys.stdout.write(line)
-PY
+' "$WORKDIR" "$WHEEL" "${HOME:-}" "${USER:-}"
 }
 
 if [[ -n "$TRANSCRIPT" ]]; then
@@ -60,9 +60,9 @@ fi
 emit() {
   local clean
   clean="$(printf '%s\n' "$*" | sanitize)"
-  printf '%s' "$clean"
+  printf '%s\n' "$clean"
   if [[ -n "$TRANSCRIPT" ]]; then
-    printf '%s' "$clean" >> "$TRANSCRIPT"
+    printf '%s\n' "$clean" >> "$TRANSCRIPT"
   fi
 }
 
@@ -109,13 +109,13 @@ FP_BEFORE="$("$PY" -c "$FP_SCRIPT" "$SOURCE_REPO")"
 emit "Source Git SHA-256 fingerprint (before): $FP_BEFORE"
 
 run_step "5. Inspect original Git history" git -C "$SOURCE_REPO" log --graph --decorate --oneline --all
-run_step "6a. Preflight without exclusions (expected refusal for non-native tag v0.2.0)" "$G2L" preflight --source "$SOURCE_REPO" --tip main --all-branches || true
-run_step "6b. Preflight with --all-branches --exclude-tags" "$G2L" preflight --source "$SOURCE_REPO" --tip main --all-branches --exclude-tags
-run_step "7. Migrate to offline Lore repository with lossless excluded-archive sidecar" "$G2L" migrate --source "$SOURCE_REPO" --tip main --output "$OUT_DIR" --all-branches --exclude-tags --archive-excluded --progress
+run_step "6a. Preflight without exclusions (expected refusal for tag v0.2.0 and ORIG_HEAD)" "$G2L" preflight --source "$SOURCE_REPO" --tip main --all-branches || true
+run_step "6b. Preflight with --all-branches --exclude-tags --exclude-other-refs" "$G2L" preflight --source "$SOURCE_REPO" --tip main --all-branches --exclude-tags --exclude-other-refs
+run_step "7. Migrate to offline Lore repository with lossless excluded-archive sidecar" "$G2L" migrate --source "$SOURCE_REPO" --tip main --output "$OUT_DIR" --all-branches --exclude-tags --exclude-other-refs --archive-excluded --progress
 
 emit ""
 emit "=== 8. Independent verification via git2lore verify ==="
-VERIFY_OUT="$("$G2L" verify --source "$SOURCE_REPO" --tip main --output "$OUT_DIR" --lore "$LORE_CLI" --all-branches --exclude-tags --archive-excluded --progress 2>&1)"
+VERIFY_OUT="$("$G2L" verify --source "$SOURCE_REPO" --tip main --output "$OUT_DIR" --lore "$LORE_CLI" --all-branches --exclude-tags --exclude-other-refs --archive-excluded --progress 2>&1)"
 printf '%s\n' "$VERIFY_OUT" | sanitize | { if [[ -n "$TRANSCRIPT" ]]; then tee -a "$TRANSCRIPT"; else cat; fi; }
 if [[ -n "$VERIFY_REPORT" ]]; then
   printf '%s\n' "$VERIFY_OUT" | grep -v '^\[git2lore\]' > "$VERIFY_REPORT"

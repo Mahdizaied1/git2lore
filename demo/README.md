@@ -9,7 +9,7 @@ This self-contained, offline demonstration lets you try `git2lore` end to end wi
 1. **Fresh install from a release wheel** inside an isolated Python 3.12 virtual environment.
 2. **Real Lore CLI download** using `git2lore fetch-lore` with pinned SHA-256 verification (no pre-installed Lore required).
 3. **Realistic Git history** with three synthetic contributors, branches (`main`, `feature/audio`, `release/v0.2`), a two-parent merge, edits, deletions, an executable script (`tools/build_check.sh`, `100755`), a case-only rename (`assets/Ship.png` → `assets/ship.png`), binary PNG/WAV assets, two local Git LFS assets, and an annotated tag (`v0.2.0`).
-4. **Explicit preflight refusal and guidance** for the non-native Git tag (`v0.2.0`), followed by `--exclude-tags`.
+4. **Explicit preflight refusal and guidance** for the non-native Git tag (`v0.2.0`) and merge-generated `ORIG_HEAD`, followed by `--exclude-tags --exclude-other-refs`.
 5. **Offline migration with lossless sidecar archive** (`--archive-excluded`) preserving `v0.2.0` separately under `excluded-archive/` while keeping native Lore history clean.
 6. **Independent verification** via `git2lore verify` confirming every revision, parent chain, branch tip, path, byte, mode, LFS payload, metadata entry, and sidecar digest.
 7. **Source immutability** proved by comparing a full SHA-256 fingerprint of the Git repository before and after migration.
