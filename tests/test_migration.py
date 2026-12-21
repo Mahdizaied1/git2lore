@@ -648,6 +648,31 @@ migrate(Path(sys.argv[1]), "main", Path(sys.argv[2]))
         self.assertEqual(len(json.loads(report.stdout)["revisions"]), len(commit_ids(self.source)))
         self.assertEqual(directory_fingerprint(self.source), before)
 
+    def test_case_changing_file_directory_replacements_and_blob_reuse(self):
+        (self.source / "Item").write_bytes(b"original-payload\n" * 100)
+        (self.source / "copy-a.bin").write_bytes(b"shared-blob\x00\xff" * 64)
+        self.commit("Add Item file and shared blob")
+        (self.source / "Item").unlink()
+        (self.source / "item").mkdir()
+        (self.source / "item" / "sub.txt").write_bytes(b"inside replaced directory\n")
+        (self.source / "copy-b.bin").write_bytes(b"shared-blob\x00\xff" * 64)
+        self.commit("Replace file Item with dir item and duplicate blob")
+        (self.source / "item" / "sub.txt").unlink()
+        (self.source / "item").rmdir()
+        (self.source / "ITEM").write_bytes(b"back to file\n")
+        self.set_executable("copy-b.bin")
+        self.commit("Replace dir item with file ITEM and flip executable bit")
+        before = directory_fingerprint(self.source)
+
+        migration = self.command("migrate")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        verification = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(verification.returncode, 0, verification.stdout + verification.stderr)
+        report = json.loads(verification.stdout)
+        self.assertEqual(report["status"], "pass")
+        self.assertEqual(len(report["revisions"]), len(commit_ids(self.source)))
+        self.assertEqual(directory_fingerprint(self.source), before)
+
     def test_fresh_migration_refuses_lore_directory_created_during_setup(self):
         script = """
 import sys

@@ -46,9 +46,11 @@ def main():
                           help="Migrate without remotes, the stash and other non-branch refs, and record them as excluded")
     writer.add_argument("--output", type=Path, required=True, help="New migration output directory")
     writer.add_argument("--resume", action="store_true", help="Verify and resume an existing migration")
-    writer.add_argument("--lore", type=Path, help="Path to the standalone Lore CLI when resuming")
+    writer.add_argument("--lore", type=Path, help="Path to the standalone Lore CLI when resuming or using --remote-url")
+    writer.add_argument("--remote-url", help="Lore server repository URL (e.g. grpc://host:port/repo) to publish to")
     reader.add_argument("--output", type=Path, required=True, help="Directory produced by migrate")
     reader.add_argument("--lore", type=Path, required=True, help="Path to the pinned standalone Lore CLI")
+    reader.add_argument("--remote-url", help="Lore server repository URL to clone and independently verify")
     args = parser.parse_args()
     exclude = frozenset(
         kind for kind in ("tags", "notes", "signatures", "other-refs")
@@ -59,10 +61,10 @@ def main():
         with with_command_timeout(args.command_timeout):
             if args.command == "migrate":
                 plan = migrate(args.source, args.tip, args.output, all_branches=args.all_branches,
-                               resume=args.resume, cli=args.lore, exclude=exclude)
+                               resume=args.resume, cli=args.lore, exclude=exclude, remote_url=args.remote_url)
             elif args.command == "verify":
                 plan = verify(args.source.resolve(), args.tip, args.output.resolve(), args.lore.resolve(),
-                              all_branches=args.all_branches, exclude=exclude)
+                              all_branches=args.all_branches, exclude=exclude, remote_url=args.remote_url)
             else:
                 plan = preflight(args.source, args.tip, all_branches=args.all_branches, exclude=exclude)
     except (PreflightError, OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:

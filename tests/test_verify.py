@@ -10,6 +10,8 @@ from unittest.mock import patch
 from experiments.phase0.git_fixture import create_git_fixture, git
 
 verifier = import_module("git2lore.verify")
+migrator = import_module("git2lore.migrate")
+git_source = import_module("git2lore.git_source")
 
 
 class GitDigestTest(unittest.TestCase):
@@ -38,3 +40,23 @@ class GitDigestTest(unittest.TestCase):
             self.assertEqual(observed, {oid: (hashlib.sha256(data).digest(), len(data))
                                         for oid, data in zip(objects, payloads, strict=True)})
             self.assertEqual(pointers[objects[3]].sha256, lfs_digest.hexdigest())
+
+    def test_prefetch_small_blobs_batches_and_excludes_empty_large_and_lfs(self):
+        with TemporaryDirectory() as directory:
+            source = Path(directory) / "git"
+            create_git_fixture(source)
+            small_a = b"alpha" * 20
+            small_b = b"beta" * 20
+            small_c = b"gamma" * 20
+            empty = b""
+            oids = [git(source, "hash-object", "-w", "--stdin", payload=data).decode("ascii").strip()
+                    for data in (small_a, small_b, small_c, empty)]
+            checked = git_source.CheckedBlobs(
+                sizes={oids[0]: len(small_a), oids[1]: len(small_b), oids[2]: len(small_c), oids[3]: 0},
+                pointers={oids[2]: object()},
+            )
+            with (patch.object(migrator, "PREFETCH_BATCH_BYTES", 120),
+                  patch.object(migrator, "read_git", wraps=migrator.read_git) as commands):
+                prefetched = migrator.prefetch_small_blobs(source, [*oids, oids[0]], checked)
+            self.assertEqual(commands.call_count, 2)
+            self.assertEqual(prefetched, {oids[0]: small_a, oids[1]: small_b})

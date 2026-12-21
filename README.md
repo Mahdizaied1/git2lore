@@ -28,6 +28,19 @@ git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lor
 
 To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume verifies the revisions already written before appending and preserves their Lore IDs. If the plan exists and the Lore directory is empty, it can initialize the store and continue. A changed plan or divergent store is refused. If the store was partially initialized and cannot be read, keep the directory for diagnosis and start again with a fresh `--output`.
 
+### Remote Lore server migration (loopback / self-hosted)
+
+Pass `--remote-url <url>` (for example `grpc://127.0.0.1:50051/my-repo`) and `--lore <lore-cli>` to `migrate` to create a fresh remote-bound Lore repository, write and independently verify the complete graph locally before any push, and publish each branch without `--force`. Supported URL schemes are `grpc`, `grpcs`, `quic` and `quics`; embedded credentials and multi-segment paths are refused. Existing remote repositories and divergent remote branches are refused without overwriting.
+
+To verify against the server using a fresh independent clone (never reading the writer's local `lore/` directory), pass the same `--remote-url` to `verify`:
+
+```text
+git2lore migrate --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> --remote-url grpc://127.0.0.1:50051/my-repo
+git2lore verify  --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> --remote-url grpc://127.0.0.1:50051/my-repo
+```
+
+To resume an interrupted local write or interrupted branch push, rerun `migrate` with the same options plus `--resume`. Only remote branches that are empty or already at the exact target revision are skipped or updated. To download the pinned `loreserver` binary (`0.16.0`) for disposable local testing, run `python scripts/fetch_lore.py --server --output <new-path>`.
+
 ## What is migrated
 
 | Git feature | Behavior |
@@ -59,16 +72,17 @@ Not migrated, and not treated as history: reflogs, hooks, configuration, the ind
 
 ## Resource use
 
-Payloads larger than 8 MiB are streamed through temporary files and Lore's file-backed upload. `verify` batches uncached Git blob reads and hashes the batch in chunks. It needs temporary disk space for a copy of the Lore store, the largest materialized snapshot and one blob batch. The batch is limited to 16 MiB of payloads or one larger blob. Git and Lore CLI calls time out after 60 seconds by default. Pass `--command-timeout <seconds>` to raise the limit for a large repository or slow storage. A timed-out run retains partial output for diagnosis or `--resume`.
+Payloads larger than 8 MiB are streamed through temporary files and Lore's file-backed upload. During migration, repeated Git blob IDs reuse the stored Lore address, `revision_tree_add` calls are batched per directory depth, and small non-LFS blobs (up to 8 MiB each, 16 MiB per batch) are prefetched via `git cat-file --batch`. `verify` batches uncached Git blob reads and hashes the batch in chunks. It needs temporary disk space for a copy of the Lore store (or a fresh clone for `--remote-url`), the largest materialized snapshot and one blob batch. Git and Lore CLI calls time out after 60 seconds by default. Pass `--command-timeout <seconds>` to raise the limit for a large repository or slow storage. A timed-out run retains partial output for diagnosis or `--resume`.
 
 ## Development
 
 From a checkout with the `lore` extra installed:
 
 ```text
-python scripts/fetch_lore.py --output <new-path>
-GIT2LORE_LORE_CLI=<new-path> python -B -m unittest discover -s tests -v
-python -B experiments/phase0/test_phase0.py --lore <new-path>
+python scripts/fetch_lore.py --output <new-cli-path>
+python scripts/fetch_lore.py --server --output <new-server-path>
+GIT2LORE_LORE_CLI=<new-cli-path> GIT2LORE_LORE_SERVER=<new-server-path> python -B -m unittest discover -s tests -v
+python -B experiments/phase0/test_phase0.py --lore <new-cli-path>
 ```
 
 Set `GIT2LORE_STRESS=1` to enlarge the large-payload test to a 64 MiB Git blob, a 48 MiB LFS payload and over a thousand paths. The integration tests create disposable repositories and fingerprint them to show that the Git source and finished Lore output are not modified. `RELEASING.md`, `LEARNING.md` and `experiments/phase0/README.md` in the source distribution describe the release checks, the code paths and the original feasibility experiment.

@@ -9,11 +9,12 @@ from pathlib import Path, PurePosixPath
 from tempfile import TemporaryDirectory, TemporaryFile
 
 from .git_source import object_sizes
-from .graph import branch_plan, graph_mapping
+from .graph import branch_plan, graph_mapping, linear_plan
 from .lfs import POINTER_LIMIT, parse_pointer, provenance
 from .lore_cli import LORE_BUILD, cli_events, event_data, require_cli_version
 from .preflight import PreflightError, linear_history, read_git, resolve_tip, tree_entries
 from .refs import excluded_refs, record_detached_heads, require_selected_branches
+from .remote import expected_branch_tips, inspect_remote_branches, parse_remote_url
 
 ZERO_HASH = "0" * 64
 BLOB_BATCH_BYTES = 16 * 1024 * 1024
@@ -109,7 +110,8 @@ def compact_metadata(records):
     return {record["key"]: metadata_digest(record["value"]) for record in records}, len(records)
 
 
-def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, signed, observed=None):
+def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, signed,
+                     observed=None, *, offline=True, remote=False):
     git_parents, expected, is_signed = git_details(source, commit)
     if is_signed:
         signed.append(commit)
@@ -117,7 +119,8 @@ def compare_metadata(report, cli, repository, source, commit, entry, branch, par
     if (git_parents, entry["parent"]) != parents or entry["revisionNumber"] != number:
         report["errors"].append(f"Revision {number}: unexpected parent chain or revision number")
     if observed is None:
-        info = cli_events(cli, repository, "revision", "info", revision)
+        cmd = ("--remote", "revision", "info", revision) if remote else ("revision", "info", revision)
+        info = cli_events(cli, repository, *cmd, offline=offline)
         summaries = event_data(info, "revisionInfo")
         if len(summaries) != 1 or any(summaries[0].get(key) != entry[key] for key in entry):
             report["errors"].append(f"Revision {number}: Lore history and revision info disagree")
@@ -135,7 +138,7 @@ def compare_metadata(report, cli, repository, source, commit, entry, branch, par
     return mismatched
 
 
-def lore_file_info(cli, repository, revision, paths):
+def lore_file_info(cli, repository, revision, paths, *, offline=True):
     result = {}
     # Bound argv for Windows when a snapshot has many or long paths.
     pending, characters = [], 0
@@ -143,11 +146,11 @@ def lore_file_info(cli, repository, revision, paths):
         pending.append(path)
         characters += len(path) + 3
         if characters >= 4096:
-            events = cli_events(cli, repository, "file", "info", "--revision", revision, "--", *pending)
+            events = cli_events(cli, repository, "file", "info", "--revision", revision, "--", *pending, offline=offline)
             result.update((event["path"], event) for event in event_data(events, "fileInfo"))
             pending, characters = [], 0
     if pending:
-        events = cli_events(cli, repository, "file", "info", "--revision", revision, "--", *pending)
+        events = cli_events(cli, repository, "file", "info", "--revision", revision, "--", *pending, offline=offline)
         result.update((event["path"], event) for event in event_data(events, "fileInfo"))
     return result
 
@@ -216,8 +219,8 @@ def digest_batch(source, batch, pointers):
             yield oid, digest
 
 
-def compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number):
-    sync = cli_events(cli, repository, "revision", "sync", revision)
+def compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number, *, offline=True):
+    sync = cli_events(cli, repository, "revision", "sync", revision, offline=offline)
     targets = event_data(sync, "revisionSyncTarget")
     if len(targets) != 1 or targets[0].get("targetRevision") != revision:
         report["errors"].append(f"Revision {number}: sync did not select the requested revision")
@@ -228,7 +231,7 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
     if missing or extra:
         report["errors"].append(f"Revision {number}: materialized paths differ")
     paths = sorted(path for path, blob in expected.items() if blob is not None and seen.get(path) == "file")
-    info = lore_file_info(cli, repository, revision, paths)
+    info = lore_file_info(cli, repository, revision, paths, offline=offline)
     required = {expected[path].oid for path in paths if info.get(path, {}).get("mode") == expected[path].mode}
     git_digests.update(source_digests(source, sorted(required - git_digests.keys()), pointers))
     mismatched = []
@@ -271,7 +274,7 @@ def compare_mapping(report, actual, expected, pointers, excluded, signed, exclud
         report["errors"].append("Mapping differs from independently discovered history")
 
 
-def discover_revisions(cli, repository, expected_commits, tips):
+def discover_revisions(cli, repository, expected_commits, tips, *, offline=True, remote=False):
     """Find the persisted Git identities by following native Lore parent hashes."""
     pending = list(tips)
     by_hash = {}
@@ -280,7 +283,8 @@ def discover_revisions(cli, repository, expected_commits, tips):
         revision = pending.pop()
         if revision == ZERO_HASH or revision in by_hash:
             continue
-        info = cli_events(cli, repository, "revision", "info", revision)
+        cmd = ("--remote", "revision", "info", revision) if remote else ("revision", "info", revision)
+        info = cli_events(cli, repository, *cmd, offline=offline)
         (entry,) = event_data(info, "revisionInfo")
         records = event_data(info, "metadata")
         ids = [item["value"]["data"] for item in records if item["key"] == "git-commit"]
@@ -293,7 +297,8 @@ def discover_revisions(cli, repository, expected_commits, tips):
     return hashes, by_hash
 
 
-def verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info):
+def verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info,
+                               *, offline=True, remote=False):
     git_digests = {}
     pointers = {}
     signed = []
@@ -307,10 +312,96 @@ def verify_committed_revisions(report, cli, repository, source, plan, hashes, by
         numbers[commit] = number
         lore_parents = [hashes[parent] for parent in parents] + [ZERO_HASH] * (2 - len(parents))
         metadata = compare_metadata(report, cli, repository, source, commit, entry, branch_info[plan.owners[commit]]["id"],
-                                    (list(parents), lore_parents), number, signed, observed)
-        files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
+                                    (list(parents), lore_parents), number, signed, observed,
+                                    offline=offline, remote=remote)
+        files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number,
+                              offline=offline)
         report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
     return pointers, signed
+
+
+def verify_local_store(source, lore_dir, cli, plan, excluded, exclude):
+    """Independently verify a closed local Lore store copy against the planned Git graph."""
+    report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
+    with TemporaryDirectory(prefix="git2lore-verify-local-") as temporary:
+        repository = Path(temporary)
+        copy_lore_store(lore_dir, repository)
+        _, branch_info = inspect_lore_state(cli, repository)
+        expected_tips = expected_branch_tips(plan)
+        if branch_info.keys() != expected_tips.keys():
+            raise PreflightError("Lore branch names differ from the planned Git branches and internal lines")
+        try:
+            hashes, by_hash = discover_revisions(cli, repository, plan.parents,
+                                                 (entry["latest"] for entry in branch_info.values()))
+        except ValueError as error:
+            raise PreflightError(str(error)) from error
+        if hashes.keys() != plan.parents.keys():
+            raise PreflightError("Lore branches do not reach the complete selected Git graph")
+        if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
+            raise PreflightError("A Lore branch tip differs from its expected Git commit")
+        pointers, signed = verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info)
+        if report["errors"]:
+            raise PreflightError(f"Local Lore store failed pre-push verification: {report['errors']}")
+        return hashes, pointers, signed
+
+
+def verify_remote(source, selection, output, cli, remote_url, all_branches, excluded, exclude):
+    _, _, normalized_remote = parse_remote_url(remote_url)
+    if all_branches:
+        plan = branch_plan(source, selection)
+    else:
+        tip = resolve_tip(source, selection)
+        plan = linear_plan(tip, linear_history(source, tip))
+    record_detached_heads(source, set(plan.parents), excluded, exclude)
+    expected_tips = expected_branch_tips(plan)
+    report = {
+        "status": "fail", "tip": plan.tip, "remote_url": normalized_remote,
+        "lore_cli_build": LORE_BUILD, "errors": [], "revisions": [],
+    }
+    manifest_path = output / "mapping.json"
+    if manifest_path.is_symlink() or manifest_path.is_junction():
+        raise PreflightError(f"Refusing linked migration state: {manifest_path}")
+    manifest = json.loads(manifest_path.read_text(encoding="utf-8"))
+    with TemporaryDirectory(prefix="git2lore-verify-remote-") as temporary:
+        clone_dir = Path(temporary) / "clone"
+        try:
+            cli_events(cli, None, "clone", normalized_remote, str(clone_dir), offline=False)
+            branch_info = inspect_remote_branches(cli, clone_dir)
+        except (PreflightError, RuntimeError) as error:
+            report["errors"].append(str(error))
+            return report
+        if branch_info.keys() != expected_tips.keys():
+            report["errors"].append("Remote Lore branch names differ from the planned Git branches and internal lines")
+            return report
+        try:
+            hashes, by_hash = discover_revisions(
+                cli, clone_dir, plan.parents, (entry["latest"] for entry in branch_info.values()),
+                offline=False, remote=True,
+            )
+        except (ValueError, RuntimeError) as error:
+            report["errors"].append(str(error))
+            return report
+        if hashes.keys() != plan.parents.keys():
+            report["errors"].append("Remote Lore branches do not reach the complete selected Git graph")
+            return report
+        if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
+            report["errors"].append("A remote Lore branch tip differs from its expected Git commit")
+        pointers, signed = verify_committed_revisions(
+            report, cli, clone_dir, source, plan, hashes, by_hash, branch_info,
+            offline=False, remote=True,
+        )
+        if all_branches:
+            expected_mapping = graph_mapping(plan, hashes)
+        else:
+            expected_mapping = {
+                "format": 1, "tip": plan.tip,
+                "revisions": [{"git": git, "lore": hashes[git]} for git in plan.parents],
+            }
+        expected_mapping["remote_url"] = normalized_remote
+        compare_mapping(report, manifest, expected_mapping, pointers, excluded, signed, exclude)
+    if not report["errors"]:
+        report["status"] = "pass"
+    return report
 
 
 def verify_graph(source, selection, output, cli, excluded, exclude):
@@ -329,10 +420,7 @@ def verify_graph(source, selection, output, cli, excluded, exclude):
         except PreflightError as error:
             report["errors"].append(str(error))
             return report
-        expected_tips = {}
-        for commit in plan.parents:
-            expected_tips[plan.owners[commit]] = commit
-        expected_tips.update(plan.branches)
+        expected_tips = expected_branch_tips(plan)
         if branch_info.keys() != expected_tips.keys():
             report["errors"].append("Lore branch names differ from the planned Git branches and internal lines")
             return report
@@ -354,11 +442,13 @@ def verify_graph(source, selection, output, cli, excluded, exclude):
     return report
 
 
-def verify(source, selection, output, cli, all_branches=False, exclude=frozenset()):
+def verify(source, selection, output, cli, all_branches=False, exclude=frozenset(), remote_url=None):
     require_cli_version(cli)
     tip = resolve_tip(source, selection)
     excluded = excluded_refs(source, exclude)
     require_selected_branches(source, all_branches)
+    if remote_url is not None:
+        return verify_remote(source, selection, output, cli, remote_url, all_branches, excluded, exclude)
     if all_branches:
         return verify_graph(source, selection, output, cli, excluded, exclude)
     commits = linear_history(source, tip)

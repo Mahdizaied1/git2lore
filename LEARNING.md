@@ -137,3 +137,7 @@ A detached checkout points straight to an object ID. It can hold work outside ev
 The verifier batches new blob IDs with git cat-file --batch and checks every response header, byte count and terminator. It reads ordinary payloads in chunks and extracts the expected size and digest from LFS pointers. Run test_batches_and_streams_git_objects_and_interprets_lfs_pointers. Then run test_resumes_after_interruption_before_lore_initialization to see the distinction between an empty planned directory and a damaged nonempty store.
 
 Run test_preserves_case_only_renames_with_nested_edits. Follow apply_case_renames in [lore_writer.py](git2lore/lore_writer.py). It moves directories first, then resolves children under the new spelling. Compare a move plus mode/content update with the file/directory replacement case, which uses deletion and addition.
+
+## Remote migration and write batching
+
+Read [remote.py](git2lore/remote.py) alongside `write_graph()` in [lore_writer.py](git2lore/lore_writer.py) and `verify_remote()` in [verify.py](git2lore/verify.py). Follow the order: URL validation, fresh remote check, local offline writes with OID caching and depth-batched adds, independent pre-push verification on a copied store, remote branch validation (`force=False`), owning branches before aliases, and independent clone readback. Run `tests/test_remote.py` against a disposable loopback `loreserver` to observe interruption recovery and conflict refusal.

@@ -10,6 +10,7 @@ from tempfile import NamedTemporaryFile, TemporaryDirectory
 from .lfs import provenance
 from .lore_cli import LORE_BUILD, require_cli_version
 from .preflight import PreflightError
+from .remote import configured_remote_url, parse_remote_url
 from .verify import (
     ZERO_HASH,
     copy_lore_store,
@@ -59,7 +60,7 @@ def write_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def saved_plan(plan, all_branches, pointers, excluded, signed):
+def saved_plan(plan, all_branches, pointers, excluded, signed, remote_url=None):
     record = {
         "format": 1, "lore_build": LORE_BUILD, "all_branches": all_branches, "tip": plan.tip,
         "branches": plan.branches, "commits": list(plan.parents), "lfs": provenance(pointers),
@@ -68,6 +69,8 @@ def saved_plan(plan, all_branches, pointers, excluded, signed):
         record["excluded_refs"] = excluded
     if signed:
         record["excluded_signatures"] = signed
+    if remote_url is not None:
+        record["remote_url"] = remote_url
     return record
 
 
@@ -97,12 +100,19 @@ def check_branch_progress(plan, hashes, branches):
             raise PreflightError(f"Persisted Lore branch {name!r} has a divergent tip")
 
 
-def recover(source, destination, cli, plan):
+def recover(source, destination, cli, plan, remote_url=None):
     require_cli_version(cli)
     lore = destination / "lore"
     # The process can stop after mkdir and before the native SDK creates any state.
     if not lore.exists() or (lore.is_dir() and not any(lore.iterdir())):
         return None
+    if remote_url is not None:
+        expected_server, _, _ = parse_remote_url(remote_url)
+        actual_server = configured_remote_url(lore)
+        if actual_server != expected_server:
+            raise PreflightError(
+                f"Persisted Lore store remote {actual_server!r} does not match requested server {expected_server!r}"
+            )
     with TemporaryDirectory(prefix="git2lore-resume-") as temporary:
         repository = Path(temporary)
         copy_lore_store(lore, repository)

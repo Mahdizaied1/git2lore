@@ -14,10 +14,16 @@ def require_cli_version(cli):
         raise RuntimeError(f"Expected Lore CLI build {LORE_BUILD}, got {observed}")
 
 
-def cli_events(cli, repository, *command):
+def cli_events(cli, repository, *command, offline=True):
+    args = [str(cli)]
+    if repository is not None:
+        args.extend(["--repository", str(repository)])
+    if offline:
+        args.append("--offline")
+    args.extend(["--json", *command])
     result = subprocess.run(
-        [str(cli), "--repository", str(repository), "--offline", "--json", *command],
-        cwd=repository,
+        args,
+        cwd=repository if repository is not None else None,
         capture_output=True,
         encoding="utf-8",
         timeout=command_timeout.get(),

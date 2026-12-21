@@ -25,6 +25,19 @@ ASSETS = {
 }
 
 
+SERVER_ASSETS = {
+    ("Windows", "x86_64"): (
+        "x86_64-pc-windows-msvc.zip", "6ab4957f13da874688d4355e9e54c1fb56a4ee67798a4accd55d115a9006720e",
+    ),
+    ("Linux", "x86_64"): (
+        "x86_64-unknown-linux-gnu.tar.gz", "326f2044480736b72ad3381e6fce20c806684c6726aeb94635e5565edda1a0a4",
+    ),
+    ("Darwin", "arm64"): (
+        "aarch64-apple-darwin.tar.gz", "d1b34e49ed2e888c38aae05e5e8bb8139525ecf2682195aed9a57041a66bf0ce",
+    ),
+}
+
+
 def extract_binary(archive, output, binary):
     if archive.suffix == ".zip":
         with zipfile.ZipFile(archive) as package:
@@ -42,13 +55,18 @@ def extract_binary(archive, output, binary):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output", required=True, type=Path, help="New path for the Lore executable")
-    output = parser.parse_args().output
+    parser.add_argument("--server", action="store_true", help="Download the pinned loreserver binary instead of the CLI")
+    args = parser.parse_args()
+    output = args.output
     system = platform.system()
     machine = platform.machine().lower().replace("amd64", "x86_64")
-    if (system, machine) not in ASSETS:
-        parser.error(f"No pinned Lore CLI asset is configured for {system} {machine}")
-    suffix, expected = ASSETS[system, machine]
-    filename = f"lore-{VERSION}-{suffix}"
+    assets = SERVER_ASSETS if args.server else ASSETS
+    if (system, machine) not in assets:
+        kind = "Lore server" if args.server else "Lore CLI"
+        parser.error(f"No pinned {kind} asset is configured for {system} {machine}")
+    suffix, expected = assets[system, machine]
+    prefix = "loreserver" if args.server else "lore"
+    filename = f"{prefix}-{VERSION}-{suffix}"
     with TemporaryDirectory(prefix="git2lore-cli-") as temporary:
         archive = Path(temporary) / filename
         with urllib.request.urlopen(f"{RELEASE}/{filename}", timeout=60) as response, archive.open("wb") as payload:
@@ -56,7 +74,7 @@ def main():
         with archive.open("rb") as payload:
             if hashlib.file_digest(payload, "sha256").hexdigest() != expected:
                 raise RuntimeError(f"Checksum mismatch for {filename}")
-        extract_binary(archive, output, "lore.exe" if system == "Windows" else "lore")
+        extract_binary(archive, output, f"{prefix}.exe" if system == "Windows" else prefix)
     print(output.resolve())
 
 

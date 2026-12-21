@@ -6,12 +6,14 @@ from pathlib import Path, PurePosixPath
 from types import SimpleNamespace
 
 from lore import Lore, native
-from lore.types import LoreAddress, LoreMetadata, LoreRevisionIdentifier, LoreRevisionTree
+from lore.types import LoreAddress, LoreMetadata, LoreRevisionIdentifier, LoreRevisionTree, LoreStorageRemoteConfig
 from lore.types.args import (
     LoreBranchInfoArgs,
     LoreGlobalArgs,
     LoreRepositoryCreateArgs,
     LoreRevisionGraphBranchCreateArgs,
+    LoreRevisionGraphBranchPushArgs,
+    LoreRevisionGraphBranchPushOptions,
     LoreRevisionTreeAddArgs,
     LoreRevisionTreeAddEntry,
     LoreRevisionTreeCloseArgs,
@@ -38,6 +40,7 @@ from lore.types.args import (
 from lore.types.enums import LoreEventTag, LoreNodeType
 
 from .lore_cli import LORE_BUILD
+from .remote import expected_branch_tips, push_order
 
 SDK_VERSION = "0.16.0"
 
@@ -56,15 +59,34 @@ def one_event(operation, tag):
 
 
 @contextmanager
-def open_store(settings, repository):
+def open_store(settings, repository, remote_url=None):
+    options = {"repository_path": str(repository.path)}
+    if remote_url is not None:
+        options["remote_config"] = LoreStorageRemoteConfig(remote_url=remote_url)
+        options["has_remote_config"] = True
     store = one_event(
-        Lore.storage_open(settings, LoreStorageOpenArgs(repository_path=str(repository.path))),
+        Lore.storage_open(settings, LoreStorageOpenArgs(**options)),
         LoreEventTag.STORAGE_OPENED,
     ).handle_id
     try:
         yield store
     finally:
         Lore.storage_close(settings, LoreStorageCloseArgs(handle=store)).wait()
+
+
+def push_branch(settings, store, repository_id, branch_id):
+    return one_event(
+        Lore.revision_graph_branch_push(
+            settings,
+            LoreRevisionGraphBranchPushArgs(
+                store=store,
+                repository=repository_id,
+                branch=branch_id,
+                options=LoreRevisionGraphBranchPushOptions(force=False, fast_forward_merge=False),
+            ),
+        ),
+        LoreEventTag.REVISION_GRAPH_BRANCH_PUSHED,
+    )
 
 
 @contextmanager
@@ -140,7 +162,7 @@ def apply_case_renames(settings, tree, previous, current):
     return snapshot
 
 
-def update_tree(settings, tree, store, repository_id, previous, current, read_payload):
+def update_tree(settings, tree, store, repository_id, previous, current, read_payload, blob_cache=None):
     """Paths map to file payload identifiers, optionally carrying a mode, and None for directories."""
     previous = apply_case_renames(settings, tree, previous, current)
     shared = previous.keys() & current.keys()
@@ -154,26 +176,46 @@ def update_tree(settings, tree, store, repository_id, previous, current, read_pa
     if deletes:
         Lore.revision_tree_delete(settings, LoreRevisionTreeDeleteArgs(handle=tree, entries=deletes)).wait()
 
+    def store_or_reuse(payload):
+        oid = getattr(payload, "oid", None)
+        if blob_cache is not None and oid is not None and oid in blob_cache:
+            return blob_cache[oid]
+        size, address = store_blob(settings, store, repository_id, read_payload(payload))
+        if blob_cache is not None and oid is not None:
+            blob_cache[oid] = (size, address)
+        return size, address
+
+    by_depth = {}
     for path in sorted((current.keys() - previous.keys()) | replaced):
-        payload = current[path]
-        parent = "" if path.parent == PurePosixPath(".") else path.parent.as_posix()
-        node = LoreRevisionTreeAddEntry(
-            parent_node_id=resolve_node(settings, tree, parent), name=path.name, kind=LoreNodeType.DIRECTORY,
-        )
-        if payload is not None:
-            size, address = store_blob(settings, store, repository_id, read_payload(payload))
-            node = LoreRevisionTreeAddEntry(
-                parent_node_id=node.parent_node_id, name=path.name, kind=LoreNodeType.FILE,
-                mode=file_mode(payload), size=size, address=address,
-            )
-        Lore.revision_tree_add(settings, LoreRevisionTreeAddArgs(handle=tree, entries=[node])).wait()
+        by_depth.setdefault(len(path.parts), []).append(path)
+    for depth in sorted(by_depth):
+        parent_nodes = {}
+        entries = []
+        for path in by_depth[depth]:
+            payload = current[path]
+            parent = "" if path.parent == PurePosixPath(".") else path.parent.as_posix()
+            if parent not in parent_nodes:
+                parent_nodes[parent] = resolve_node(settings, tree, parent)
+            parent_id = parent_nodes[parent]
+            if payload is None:
+                entries.append(LoreRevisionTreeAddEntry(
+                    parent_node_id=parent_id, name=path.name, kind=LoreNodeType.DIRECTORY,
+                ))
+            else:
+                size, address = store_or_reuse(payload)
+                entries.append(LoreRevisionTreeAddEntry(
+                    parent_node_id=parent_id, name=path.name, kind=LoreNodeType.FILE,
+                    mode=file_mode(payload), size=size, address=address,
+                ))
+        for start in range(0, len(entries), 256):
+            Lore.revision_tree_add(settings, LoreRevisionTreeAddArgs(handle=tree, entries=entries[start:start + 256])).wait()
 
     edits = []
     for path in sorted(shared - replaced):
         payload = current[path]
         if previous[path] == payload:
             continue
-        size, address = store_blob(settings, store, repository_id, read_payload(payload))
+        size, address = store_or_reuse(payload)
         edits.append(LoreRevisionTreeModifyEntry(
             node_id=resolve_node(settings, tree, path.as_posix()), mode=file_mode(payload), size=size,
             address=address,
@@ -222,9 +264,9 @@ def write_revisions(repository, revisions, read_payload=bytes):
         Lore.shutdown()
 
 
-def create_repository(settings):
+def create_repository(settings, repository_url="git2lore-fixture"):
     repository = one_event(
-        Lore.repository_create(settings, LoreRepositoryCreateArgs(repository_url="git2lore-fixture")),
+        Lore.repository_create(settings, LoreRepositoryCreateArgs(repository_url=repository_url)),
         LoreEventTag.REPOSITORY_CREATE,
     )
     branch = one_event(Lore.branch_info(settings, LoreBranchInfoArgs(branch="main")), LoreEventTag.BRANCH_INFO)
@@ -243,7 +285,9 @@ def flush_store(settings, store):
     Lore.storage_flush(settings, LoreStorageFlushArgs(handle=store)).wait()
 
 
-def write_graph(repository, plan, snapshot, metadata, read_payload, progress=None, *, resume=False):
+def write_graph(repository, plan, snapshot, metadata, read_payload, progress=None, *,
+                resume=False, remote_url=None, server_url=None, prepare_commit=None,
+                verify_before_push=None, remote_publish_plan=None):
     """Commit each Git snapshot against its exact first and optional second parent."""
     settings = LoreGlobalArgs(repository_path=str(repository), offline=True, no_gc=True, sync_data=True)
     try:
@@ -254,7 +298,11 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                 if (not resume or repository.is_symlink() or repository.is_junction()
                         or not repository.is_dir() or any(repository.iterdir())):
                     raise
-            created, main = create_repository(settings)
+            if remote_url is not None:
+                remote_settings = LoreGlobalArgs(repository_path=str(repository), offline=False, no_gc=True, sync_data=True)
+                created, main = create_repository(remote_settings, repository_url=remote_url)
+            else:
+                created, main = create_repository(settings)
             branch_ids = {"main": main.id}
             branch_tips = {"main": None}
             hashes = {}
@@ -265,6 +313,7 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
             branch_ids = {name: bytes.fromhex(branch["id"]) for name, branch in progress.branches.items()}
             branch_tips = {name: source_ids.get(branch["latest"]) for name, branch in progress.branches.items()}
         last_commit, last_snapshot = None, {}
+        uploaded_blobs = {}
         with open_store(settings, created) as store:
             for commit, parents in plan.parents.items():
                 if commit in hashes:
@@ -283,8 +332,10 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                 else:
                     previous = snapshot(parent) if parent else {}
                 current = snapshot(commit)
+                if prepare_commit is not None:
+                    prepare_commit(previous, current, uploaded_blobs)
                 with load_tree(settings, store, created, first) as tree:
-                    update_tree(settings, tree, store, created.id, previous, current, read_payload)
+                    update_tree(settings, tree, store, created.id, previous, current, read_payload, uploaded_blobs)
                     hashes[commit] = commit_tree(settings, tree, metadata(commit), branch_ids[name], second)
                 branch_tips[name] = commit
                 last_commit, last_snapshot = commit, current
@@ -294,9 +345,28 @@ def write_graph(repository, plan, snapshot, metadata, read_payload, progress=Non
                     alias = create_branch(settings, store, created, name, bytes.fromhex(hashes[tip]))
                     if alias.latest.hex() != hashes[tip]:
                         raise RuntimeError(f"Lore branch {name!r} did not retain its Git tip {tip}")
+                    branch_ids[name] = alias.branch
+                    branch_tips[name] = tip
                 elif branch_tips[name] != tip:
                     raise RuntimeError(f"Lore branch {name!r} did not retain its Git tip {tip}")
             flush_store(settings, store)
+
+        if remote_url is not None:
+            if verify_before_push is not None:
+                verify_before_push(hashes)
+            already_pushed = remote_publish_plan(hashes) if remote_publish_plan is not None else set()
+            expected_tips = expected_branch_tips(plan)
+            remote_settings = LoreGlobalArgs(repository_path=str(repository), offline=False, no_gc=True, sync_data=True)
+            with open_store(remote_settings, created, remote_url=server_url) as store:
+                for name in push_order(plan):
+                    if name in already_pushed:
+                        continue
+                    pushed = push_branch(remote_settings, store, created.id, branch_ids[name])
+                    expected_hash = hashes[expected_tips[name]]
+                    if pushed.remote_latest.hex() != expected_hash:
+                        raise RuntimeError(
+                            f"Remote Lore branch {name!r} ended at {pushed.remote_latest.hex()}, expected {expected_hash}"
+                        )
         return hashes
     finally:
         Lore.shutdown()
