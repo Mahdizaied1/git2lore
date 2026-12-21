@@ -58,6 +58,16 @@ def create_git_fixture(repository):
     )
 
 
+def sign_commit(repository, revision, *headers):
+    """Store a copy of a commit with extra signature header lines; nothing checks the signature."""
+    raw_headers, message = git(repository, "cat-file", "commit", revision).split(b"\n\n", 1)
+    signed = raw_headers + b"".join(b"\n" + header.encode("ascii") for header in headers) + b"\n\n" + message
+    return git(repository, "hash-object", "-t", "commit", "-w", "--stdin", payload=signed).decode("ascii").strip()
+
+
+PGP_SIGNATURE = ("gpgsig -----BEGIN PGP SIGNATURE-----", " ", " iQEzBAABCAAdFiEE", " -----END PGP SIGNATURE-----")
+
+
 def commit_ids(repository):
     return git(repository, "rev-list", "--reverse", "HEAD").decode("ascii").splitlines()
 

@@ -59,13 +59,15 @@ def write_json(path, data):
         temporary.unlink(missing_ok=True)
 
 
-def saved_plan(plan, all_branches, pointers, excluded):
+def saved_plan(plan, all_branches, pointers, excluded, signed):
     record = {
         "format": 1, "lore_build": LORE_BUILD, "all_branches": all_branches, "tip": plan.tip,
         "branches": plan.branches, "commits": list(plan.parents), "lfs": provenance(pointers),
     }
     if excluded:
         record["excluded_refs"] = excluded
+    if signed:
+        record["excluded_signatures"] = signed
     return record
 
 

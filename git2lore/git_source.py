@@ -3,7 +3,7 @@
 import io
 import re
 import unicodedata
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import PurePosixPath
 
 from .lfs import LfsPointer, POINTER_LIMIT, parse_pointer, verify_local_object
@@ -15,19 +15,26 @@ RESERVED_NAMES = {"CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$"} | {
     f"{prefix}{number}" for prefix in ("COM", "LPT") for number in "123456789¹²³"
 }
 IDENTITY = re.compile(r"(.+ <[^<>]*>) (\d+) ([+-][0-9]{4})", re.ASCII)
+SIGNATURE_HEADERS = frozenset({"gpgsig", "gpgsig-sha256"})
 
 
 @dataclass(frozen=True)
 class CheckedBlobs:
     sizes: dict[str, int]
     pointers: dict[str, LfsPointer]
+    signed: list[str] = field(default_factory=list)
 
 
 def read_snapshot(source, commit):
     return {PurePosixPath(name): oid for name, oid in tree_entries(source, commit)}
 
 
-def read_metadata(source, commit):
+def read_metadata(source, commit, exclude=frozenset()):
+    return parse_commit(source, commit, exclude)[0]
+
+
+def parse_commit(source, commit, exclude=frozenset()):
+    """Return a commit's Lore metadata and whether an explicitly excluded signature was dropped."""
     raw = read_git(source, "cat-file", "commit", commit)
     if len(raw) > MAX_GIT_METADATA_BYTES or b"\0" in raw:
         raise PreflightError(f"Commit {commit} has oversized metadata or contains a NUL byte")
@@ -37,9 +44,22 @@ def read_metadata(source, commit):
         raise PreflightError(f"Commit {commit} lacks UTF-8 metadata or a message separator") from error
 
     fields = {}
+    key = None
     for header in headers.split("\n"):
+        # Signature headers continue on lines that begin with a space.
+        if header.startswith(" ") and key in SIGNATURE_HEADERS:
+            continue
         key, _, value = header.partition(" ")
         if key == "parent":
+            continue
+        if key in SIGNATURE_HEADERS and key not in fields:
+            if "signatures" not in exclude:
+                raise PreflightError(
+                    f"Commit {commit} is signed ({key}), and Lore cannot carry Git signatures. "
+                    "Pass --exclude-signatures to migrate without them and record the signed commits "
+                    "in plan.json and mapping.json"
+                )
+            fields[key] = None
             continue
         if key not in {"tree", "author", "committer"} or key in fields:
             raise PreflightError(f"Commit {commit} contains an unsupported or duplicate Git header {key!r}")
@@ -61,7 +81,7 @@ def read_metadata(source, commit):
         "git-commit": commit,
         "git-author": fields["author"],
         "git-committer": fields["committer"],
-    }
+    }, not SIGNATURE_HEADERS.isdisjoint(fields)
 
 
 def portable_paths(snapshot, commit):
@@ -142,7 +162,7 @@ def validate_blobs(source, commit, current, checked, lfs_storage):
         checked.pointers.update(validated.pointers)
 
 
-def inspect_commits(source, commits, lfs_storage):
+def inspect_commits(source, commits, lfs_storage, exclude=frozenset()):
     checked = CheckedBlobs({}, {})
     previous = {}
     previous_paths = {}
@@ -155,15 +175,16 @@ def inspect_commits(source, commits, lfs_storage):
         current = read_snapshot(source, commit)
         paths = portable_paths(current, commit)
         validate_transition(commit, previous, current, previous_paths, paths)
-        read_metadata(source, commit)
+        if parse_commit(source, commit, exclude)[1]:
+            checked.signed.append(commit)
         validate_blobs(source, commit, current, checked, lfs_storage)
         previous, previous_paths = current, paths
         previous_commit = commit
     return checked
 
 
-def inspect_source(source, selection, lfs_storage):
+def inspect_source(source, selection, lfs_storage, exclude=frozenset()):
     tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
     parents = {commit: commits[max(0, index - 1):index] for index, commit in enumerate(commits)}
-    return tip, commits, inspect_commits(source, parents, lfs_storage)
+    return tip, commits, inspect_commits(source, parents, lfs_storage, exclude)

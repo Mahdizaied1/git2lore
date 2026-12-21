@@ -34,7 +34,7 @@ def new_destination(source, destination, resume=False):
     return destination
 
 
-def migration_mapping(plan, hashes, all_branches, pointers, excluded):
+def migration_mapping(plan, hashes, all_branches, pointers, excluded, signed):
     if all_branches:
         mapping = graph_mapping(plan, hashes)
     else:
@@ -46,6 +46,8 @@ def migration_mapping(plan, hashes, all_branches, pointers, excluded):
         mapping["lfs"] = provenance(pointers)
     if excluded:
         mapping["excluded_refs"] = excluded
+    if signed:
+        mapping["excluded_signatures"] = signed
     return mapping
 
 
@@ -75,19 +77,20 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
     excluded = excluded_refs(source, exclude)
     if all_branches:
         plan = branch_plan(source, selection)
-        checked = inspect_commits(source, plan.parents, lfs_storage)
+        checked = inspect_commits(source, plan.parents, lfs_storage, exclude)
     else:
-        tip, commits, checked = inspect_source(source, selection, lfs_storage)
+        tip, commits, checked = inspect_source(source, selection, lfs_storage, exclude)
         plan = linear_plan(tip, commits)
     require_sdk_version()
     pointers = checked.pointers
+    signed = checked.signed
 
     if not resume:
         destination.mkdir()
     checkpoint = destination / "plan.json"
     manifest = destination / "mapping.json"
     with output_lock(destination):
-        record = saved_plan(plan, all_branches, pointers, excluded)
+        record = saved_plan(plan, all_branches, pointers, excluded, signed)
         progress = None
         if resume:
             if json.loads(checkpoint.read_text(encoding="utf-8")) != record:
@@ -96,7 +99,7 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
             if manifest.exists():
                 if progress is None or progress.hashes.keys() != plan.parents.keys():
                     raise PreflightError("A completed mapping exists but the Lore store is incomplete")
-                mapping = migration_mapping(plan, progress.hashes, all_branches, pointers, excluded)
+                mapping = migration_mapping(plan, progress.hashes, all_branches, pointers, excluded, signed)
                 if json.loads(manifest.read_text(encoding="utf-8")) != mapping:
                     raise PreflightError("Completed mapping.json differs from verified Lore history")
                 if progress.branches.keys() != plan.branches.keys() | set(plan.owners.values()):
@@ -112,10 +115,10 @@ def migrate(source, selection, destination, all_branches=False, resume=False, cl
                     return payload_for(source, blob.oid, checked, lfs_storage, staging)
 
                 hashes = write_graph(destination / "lore", plan, lambda commit: read_snapshot(source, commit),
-                                     lambda commit: read_metadata(source, commit), read_payload, progress)
+                                     lambda commit: read_metadata(source, commit, exclude), read_payload, progress)
             if len(set(hashes.values())) != len(plan.parents):
                 raise RuntimeError("Lore writer did not produce one distinct revision per Git commit")
-            mapping = migration_mapping(plan, hashes, all_branches, pointers, excluded)
+            mapping = migration_mapping(plan, hashes, all_branches, pointers, excluded, signed)
             write_json(manifest, mapping)
         except (LoreError, RuntimeError, OSError, PreflightError) as error:
             raise PreflightError(f"Migration failed. Incomplete output remains at {destination}\n{error}") from error

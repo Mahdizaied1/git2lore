@@ -112,13 +112,15 @@ def preflight(source: Path, selection: str, all_branches: bool = False, exclude=
     lfs_storage = lfs_objects(source)
     if all_branches:
         plan = branch_plan(source, selection)
-        checked = inspect_commits(source, plan.parents, lfs_storage)
+        checked = inspect_commits(source, plan.parents, lfs_storage, exclude)
         result = {"tip": plan.tip, "branches": plan.branches, "commits": list(plan.parents)}
     else:
-        tip, commits, checked = inspect_source(source, selection, lfs_storage)
+        tip, commits, checked = inspect_source(source, selection, lfs_storage, exclude)
         result = {"tip": tip, "commits": commits}
     if checked.pointers:
         result["lfs"] = provenance(checked.pointers)
     if excluded:
         result["excluded_refs"] = excluded
+    if checked.signed:
+        result["excluded_signatures"] = checked.signed
     return result

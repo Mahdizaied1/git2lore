@@ -108,6 +108,10 @@ Lore stores a caller-defined 13-bit mode per file node and reads bit 0 as the ex
 
 Lore `0.16.0` has no tags or notes. `refs.py` lists `refs/tags/` and `refs/notes/` before any output exists and refuses them unless the caller passes `--exclude-tags` or `--exclude-notes`. Excluded refs and their targets go into `plan.json` and `mapping.json`, so resume refuses a changed set and verify detects one. Lightweight tags point at commits, annotated tags at tag objects, and notes refs at notes commits. The record keeps the ref's direct target in each case. [Ref policy](git2lore/refs.py) · [Tests](tests/test_migration.py)
 
+## Commit signatures
+
+A `gpgsig` (or `gpgsig-sha256`) header signs the exact bytes of a Git commit object. Lore revisions are different objects, so a copied signature could never verify. `parse_commit` in `git_source.py` skips a signature header and its space-prefixed continuation lines only when `--exclude-signatures` is given. Any other continuation line, duplicate signature or extra header is still refused. The signed commit IDs are collected in history order into `plan.json` and `mapping.json`. The verifier finds them again by a different route (`git show --format=raw`) and compares the two lists. To follow the header parsing, run `test_refuses_signed_commits_unless_explicitly_excluded`. [Header parser](git2lore/git_source.py) · [Tests](tests/test_preflight.py)
+
 ## Git LFS
 
 A Git LFS pointer stores the SHA-256 and size of a payload. `lfs.py` parses canonical pointers, resolves the local content-addressed file and checks the actual bytes. The migration verifies the file again if it reads the payload later. Independent readback compares Lore bytes with the digest and size from the source pointer. Run the LFS integration tests to observe missing, corrupt, extended and valid pointers. [LFS implementation](git2lore/lfs.py) · [Git LFS specification](https://github.com/git-lfs/git-lfs/blob/main/docs/spec.md)

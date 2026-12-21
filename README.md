@@ -2,7 +2,7 @@
 
 git2lore recreates a selected Git history in a new, local, offline [Lore](https://github.com/EpicGames/lore) repository. It handles linear histories, or all local branches with two-parent merges, plus local Git LFS payloads. A separate verifier reads the result back through the standalone Lore CLI and compares the revision graph, paths, file bytes, file modes and metadata with Git.
 
-This is an experimental alpha (`0.1.0a1`). It is pinned to Lore `0.16.0` and has been validated on Windows x64 and Linux x64 only. It refuses Git features it cannot reproduce exactly, rather than dropping them. Keep your Git repository: git2lore never modifies it, and nothing here is a substitute for a backup.
+This is an experimental alpha (`0.1.0a1`). It is pinned to Lore `0.16.0` and has been validated on Windows x64 and Linux x64 only. It refuses Git features it cannot reproduce exactly, rather than dropping them. Tags, notes and commit signatures can be left out only with an explicit option, and whatever is left out is recorded. Keep your Git repository: git2lore never modifies it, and nothing here is a substitute for a backup.
 
 ## Requirements
 
@@ -24,7 +24,7 @@ git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lor
 
 `--source` is the repository root (a worktree root or a bare repository). `--output` must be a new path outside the repository, its Git directories, its worktrees and its Git LFS storage. `preflight` performs every source check that `migrate` does and prints the plan as JSON without writing anything. Use the resolved commit ID it reports as `--tip` to pin the same input in later runs.
 
-`migrate` writes `plan.json`, then `lore/` (the Lore repository), and finally `mapping.json`, which maps each Git commit to its Lore revision. `verify` works on a temporary copy of the Lore store and prints a JSON report. It exits with status 1 if any revision, path, byte, mode, metadata entry, branch tip or mapping entry differs. Pass the same selection options (`--tip`, `--all-branches`, `--exclude-tags`, `--exclude-notes`) to all three commands.
+`migrate` writes `plan.json`, then `lore/` (the Lore repository), and finally `mapping.json`, which maps each Git commit to its Lore revision. `verify` works on a temporary copy of the Lore store and prints a JSON report. It exits with status 1 if any revision, path, byte, mode, metadata entry, branch tip or mapping entry differs. Pass the same selection options (`--tip`, `--all-branches`, `--exclude-tags`, `--exclude-notes`, `--exclude-signatures`) to all three commands.
 
 To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume independently verifies the revisions already written before appending, and keeps their Lore IDs. It refuses a changed plan or divergent Lore state. If interruption damaged the store while it was being created, keep that directory for diagnosis and start again with a fresh `--output`.
 
@@ -44,12 +44,13 @@ To continue an interrupted migration, rerun `migrate` with the same options plus
 git2lore checks the whole selected history before it creates any output, and stops with an explanation when it finds any of the following:
 
 - Symbolic links (`120000`) and submodules (`160000`).
-- Commits with headers other than `tree`, `parent`, `author` and `committer`, including signed commits (`gpgsig`), `encoding` and `mergetag`.
+- Commits with headers other than `tree`, `parent`, `author` and `committer`, such as `encoding` and `mergetag`. Signed commits are refused unless excluded, as described below.
 - Merges in linear mode, octopus merges (three or more parents), and in `--all-branches` mode, more than one root commit.
 - Shallow clones and `info/grafts`.
 - Non-UTF-8 paths or metadata, names that are invalid or reserved on Windows, `.git` or `.lore` path components, case-insensitive path collisions, case-only renames and paths that change between file and directory.
 - Missing or corrupt LFS payloads and LFS pointer extensions.
 - **Git tags (`refs/tags/*`) and Git notes (`refs/notes/*`).** Lore `0.16.0` has no tag or notes concept, so they cannot be migrated. git2lore refuses a repository that has any, unless you pass `--exclude-tags` and/or `--exclude-notes`. With those options, every excluded ref name and the object it pointed to are recorded under `excluded_refs` in the preflight output, `plan.json` and `mapping.json`. `verify` checks that the record still matches the source. Commit messages never include note text.
+- **Signed commits (`gpgsig` and `gpgsig-sha256` headers),** including the merge commits GitHub creates from its web interface. A Git signature covers the exact Git commit object, which Lore does not reproduce, so it cannot be carried over meaningfully. git2lore refuses signed commits unless you pass `--exclude-signatures`. The signed commits are then migrated without their signatures and listed under `excluded_signatures` in the preflight output, `plan.json` and `mapping.json`. Each Lore revision still holds the original commit ID in `git-commit`, so the signature can be checked in the Git repository. `verify` independently finds the signed commits again and checks the list.
 
 Not read at all: unselected local branches in linear mode, remote-tracking branches (`refs/remotes/*`), the stash, reflogs, replace refs, hooks, configuration, the index and uncommitted working-tree changes. git2lore reads committed Git objects only.
 
@@ -69,6 +70,8 @@ python -B experiments/phase0/test_phase0.py --lore <new-path>
 
 Set `GIT2LORE_STRESS=1` to enlarge the large-payload test to a 64 MiB Git blob, a 48 MiB LFS payload and over a thousand paths. The integration tests create disposable repositories and fingerprint them to show that the Git source and finished Lore output are not modified. `RELEASING.md`, `LEARNING.md` and `experiments/phase0/README.md` in the source distribution describe the release checks, the code paths and the original feasibility experiment.
 
+Source and issues: [github.com/Mahdizaied1/git2lore](https://github.com/Mahdizaied1/git2lore).
+
 ## License
 
-MIT. Lore and `lore-vcs` are separate projects by Epic Games, distributed under their own licenses. git2lore is not affiliated with or endorsed by Epic Games.
+MIT, copyright Mahdi Zaied. Lore and `lore-vcs` are separate projects by Epic Games, distributed under their own licenses. git2lore is not affiliated with or endorsed by Epic Games.

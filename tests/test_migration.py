@@ -10,7 +10,15 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from experiments.phase0.git_fixture import commit, commit_ids, create_git_fixture, directory_fingerprint, git
+from experiments.phase0.git_fixture import (
+    PGP_SIGNATURE,
+    commit,
+    commit_ids,
+    create_git_fixture,
+    directory_fingerprint,
+    git,
+    sign_commit,
+)
 
 ROOT = Path(__file__).resolve().parents[1]
 LORE_CLI = os.environ.get("GIT2LORE_LORE_CLI")
@@ -229,6 +237,46 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: gi
         self.assertEqual(changed.returncode, 1, changed.stdout + changed.stderr)
         self.assertIn("Mapping differs from independently discovered history", json.loads(changed.stdout)["errors"])
 
+    def test_records_explicitly_excluded_signatures(self):
+        commits = commit_ids(self.source)
+        tree = git(self.source, "rev-parse", "HEAD^{tree}").decode("ascii").strip()
+        signed = sign_commit(self.source, self.commit_from_tree("Signed", tree, commits[-1]), *PGP_SIGNATURE)
+        tip = self.commit_from_tree("Unsigned child", tree, signed)
+        git(self.source, "update-ref", "refs/heads/main", tip)
+        before = directory_fingerprint(self.source)
+
+        refused = self.command("migrate")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn("--exclude-signatures", refused.stderr)
+        self.assertFalse(self.output.exists())
+
+        migration = self.command("migrate", "--exclude-signatures")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        mapping = json.loads(migration.stdout)
+        self.assertEqual(mapping["excluded_signatures"], [signed])
+        plan = json.loads((self.output / "plan.json").read_text(encoding="utf-8"))
+        self.assertEqual(plan["excluded_signatures"], [signed])
+        lore_revision = next(entry["lore"] for entry in mapping["revisions"] if entry["git"] == signed)
+        metadata = {event["data"]["key"]: event["data"]["value"]["data"]
+                    for event in self.lore("revision", "info", lore_revision) if event["tagName"] == "metadata"}
+        self.assertEqual(metadata["git-commit"], signed)
+        self.assertFalse(any("SIGNATURE" in str(value) for value in metadata.values()))
+
+        unflagged = self.command("verify", "--lore", LORE_CLI)
+        self.assertEqual(unflagged.returncode, 1, unflagged.stdout + unflagged.stderr)
+        self.assertIn(f"Git commit {signed} is signed. Pass --exclude-signatures as for migrate",
+                      json.loads(unflagged.stdout)["errors"])
+        report = self.command("verify", "--lore", LORE_CLI, "--exclude-signatures")
+        self.assertEqual(report.returncode, 0, report.stdout + report.stderr)
+        self.assertEqual(json.loads(report.stdout)["excluded_signatures"], 1)
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        del mapping["excluded_signatures"]
+        (self.output / "mapping.json").write_text(json.dumps(mapping), encoding="utf-8")
+        tampered = self.command("verify", "--lore", LORE_CLI, "--exclude-signatures")
+        self.assertEqual(tampered.returncode, 1, tampered.stdout + tampered.stderr)
+        self.assertIn("Mapping differs from independently discovered history", json.loads(tampered.stdout)["errors"])
+
     def test_resume_refuses_a_changed_set_of_excluded_tags(self):
         self.interrupt_after_flush(1)
         git(self.source, "tag", "late-tag")
@@ -394,6 +442,28 @@ hashes = write_revisions(output / "lore", revisions, read_payload=lambda oid: gi
         self.assertEqual(len(json.loads(verification.stdout)["revisions"]), 8)
         self.assertEqual(directory_fingerprint(self.source), before)
         self.assertEqual(directory_fingerprint(self.output), lore_before)
+
+    def test_excludes_signatures_from_a_signed_merge_across_branches(self):
+        base = commit_ids(self.source)[-1]
+        feature_tree = self.tree_with("feature.txt", b"feature")
+        feature = self.commit_from_tree("Feature", feature_tree, base)
+        merged = sign_commit(self.source, self.commit_from_tree("Merge pull request", feature_tree, base, feature),
+                             *PGP_SIGNATURE)
+        git(self.source, "update-ref", "refs/heads/main", merged)
+        git(self.source, "update-ref", "refs/heads/feature", feature)
+        before = directory_fingerprint(self.source)
+
+        refused = self.command("migrate", "--all-branches")
+        self.assertEqual(refused.returncode, 1)
+        self.assertIn(f"Commit {merged} is signed", refused.stderr)
+        migration = self.command("migrate", "--all-branches", "--exclude-signatures")
+        self.assertEqual(migration.returncode, 0, migration.stderr)
+        self.assertEqual(json.loads(migration.stdout)["excluded_signatures"], [merged])
+        verification = self.command("verify", "--all-branches", "--exclude-signatures", "--lore", LORE_CLI)
+        self.assertEqual(verification.returncode, 0, verification.stdout + verification.stderr)
+        report = json.loads(verification.stdout)
+        self.assertEqual((len(report["revisions"]), report["excluded_signatures"]), (5, 1))
+        self.assertEqual(directory_fingerprint(self.source), before)
 
     def test_resumes_abruptly_stopped_write_and_retains_checkpointed_revision(self):
         source_before = directory_fingerprint(self.source)

@@ -51,12 +51,15 @@ def git_details(source, commit):
     header_block = raw.decode("utf-8").split("\n\n", 1)[0]
     parents = []
     headers = {}
+    signed = False
     for line in header_block.split("\n"):
         key, _, value = line.partition(" ")
         if key == "parent":
             parents.append(value)
         elif key in {"author", "committer"}:
             headers[key] = value
+        elif key in {"gpgsig", "gpgsig-sha256"}:
+            signed = True
     author_raw = headers["author"]
     committer_raw = headers["committer"]
     author, _, _ = author_raw.rsplit(" ", 2)
@@ -72,7 +75,7 @@ def git_details(source, commit):
         "git-commit": commit,
         "git-author": author_raw,
         "git-committer": committer_raw,
-    }
+    }, signed
 
 
 def materialized_paths(repository):
@@ -93,8 +96,10 @@ def path_kind(path):
     return "tree" if path.is_dir() else "file"
 
 
-def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, info=None):
-    git_parents, expected = git_details(source, commit)
+def compare_metadata(report, cli, repository, source, commit, entry, branch, parents, number, signed, info=None):
+    git_parents, expected, is_signed = git_details(source, commit)
+    if is_signed:
+        signed.append(commit)
     revision = entry["revision"]
     if (git_parents, entry["parent"]) != parents or entry["revisionNumber"] != number:
         report["errors"].append(f"Revision {number}: unexpected parent chain or revision number")
@@ -186,13 +191,18 @@ def compare_files(report, cli, repository, source, commit, revision, git_digests
     return {"files_checked": len(paths), "missing_paths": missing, "extra_paths": extra, "mismatched_paths": sorted(mismatched)}
 
 
-def compare_mapping(report, actual, expected, pointers, excluded):
+def compare_mapping(report, actual, expected, pointers, excluded, signed, exclude):
     if pointers:
         expected["lfs"] = provenance(pointers)
         report["lfs_objects_checked"] = len(pointers)
     if excluded:
         expected["excluded_refs"] = excluded
         report["excluded_refs"] = len(excluded)
+    if signed:
+        if "signatures" not in exclude:
+            report["errors"].append(f"Git commit {signed[0]} is signed. Pass --exclude-signatures as for migrate")
+        expected["excluded_signatures"] = signed
+        report["excluded_signatures"] = len(signed)
     if actual != expected:
         report["errors"].append("Mapping differs from independently discovered history")
 
@@ -221,6 +231,7 @@ def discover_revisions(cli, repository, expected_commits, tips):
 def verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info):
     git_digests = {}
     pointers = {}
+    signed = []
     numbers = {}
     for commit, parents in plan.parents.items():
         if commit not in hashes:
@@ -230,14 +241,14 @@ def verify_committed_revisions(report, cli, repository, source, plan, hashes, by
         number = max((numbers[parent] for parent in parents), default=0) + 1
         numbers[commit] = number
         lore_parents = [hashes[parent] for parent in parents] + [ZERO_HASH] * (2 - len(parents))
-        metadata = compare_metadata(report, cli, repository, source, commit, entry,
-                                    branch_info[plan.owners[commit]]["id"], (list(parents), lore_parents), number, info)
+        metadata = compare_metadata(report, cli, repository, source, commit, entry, branch_info[plan.owners[commit]]["id"],
+                                    (list(parents), lore_parents), number, signed, info)
         files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
         report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
-    return pointers
+    return pointers, signed
 
 
-def verify_graph(source, selection, output, cli, excluded):
+def verify_graph(source, selection, output, cli, excluded, exclude):
     plan = branch_plan(source, selection)
     report = {"status": "fail", "tip": plan.tip, "lore_cli_build": LORE_BUILD, "errors": [], "revisions": []}
     manifest_path = output / "mapping.json"
@@ -270,8 +281,8 @@ def verify_graph(source, selection, output, cli, excluded):
             return report
         if any(branch_info[name]["latest"] != hashes[tip] for name, tip in expected_tips.items()):
             report["errors"].append("A Lore branch tip differs from its expected Git commit")
-        pointers = verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info)
-        compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers, excluded)
+        pointers, signed = verify_committed_revisions(report, cli, repository, source, plan, hashes, by_hash, branch_info)
+        compare_mapping(report, manifest, graph_mapping(plan, hashes), pointers, excluded, signed, exclude)
     if not report["errors"]:
         report["status"] = "pass"
     return report
@@ -281,7 +292,7 @@ def verify(source, selection, output, cli, all_branches=False, exclude=frozenset
     require_cli_version(cli)
     excluded = excluded_refs(source, exclude)
     if all_branches:
-        return verify_graph(source, selection, output, cli, excluded)
+        return verify_graph(source, selection, output, cli, excluded, exclude)
     tip = resolve_tip(source, selection)
     commits = linear_history(source, tip)
     manifest_path = output / "mapping.json"
@@ -315,14 +326,15 @@ def verify(source, selection, output, cli, all_branches=False, exclude=frozenset
         }
         git_digests = {}
         pointers = {}
+        signed = []
         for index, (commit, entry) in enumerate(zip(commits, entries, strict=True)):
             number = index + 1
             revision = entry["revision"]
             parents = (commits[max(0, index - 1):index], [hashes[index - 1] if index else ZERO_HASH, ZERO_HASH])
-            metadata = compare_metadata(report, cli, repository, source, commit, entry, branch["id"], parents, number)
+            metadata = compare_metadata(report, cli, repository, source, commit, entry, branch["id"], parents, number, signed)
             files = compare_files(report, cli, repository, source, commit, revision, git_digests, pointers, number)
             report["revisions"].append({"git": commit, "lore": revision, "metadata_mismatches": metadata, **files})
-        compare_mapping(report, manifest, expected, pointers, excluded)
+        compare_mapping(report, manifest, expected, pointers, excluded, signed, exclude)
 
     if not report["errors"]:
         report["status"] = "pass"

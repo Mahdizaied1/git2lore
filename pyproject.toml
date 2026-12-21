@@ -10,7 +10,7 @@ readme = "README.md"
 requires-python = ">=3.12"
 license = "MIT"
 license-files = ["LICENSE"]
-authors = [{ name = "git2lore contributors" }]
+authors = [{ name = "Mahdi Zaied" }]
 keywords = ["git", "lore", "migration", "version-control", "git-lfs"]
 classifiers = [
     "Development Status :: 3 - Alpha",
@@ -28,6 +28,8 @@ classifiers = [
 lore = ["lore-vcs==0.16.0"]
 
 [project.urls]
+Source = "https://github.com/Mahdizaied1/git2lore"
+Issues = "https://github.com/Mahdizaied1/git2lore/issues"
 "Lore v0.16.0" = "https://github.com/EpicGames/lore/releases/tag/v0.16.0"
 "Lore import request" = "https://github.com/EpicGames/lore/issues/23"
 

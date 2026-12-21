@@ -7,7 +7,14 @@ import unittest
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
-from experiments.phase0.git_fixture import commit_ids, create_git_fixture, directory_fingerprint, git
+from experiments.phase0.git_fixture import (
+    PGP_SIGNATURE,
+    commit_ids,
+    create_git_fixture,
+    directory_fingerprint,
+    git,
+    sign_commit,
+)
 
 REPOSITORY = Path(__file__).resolve().parents[1]
 IDENTITY = {
@@ -96,6 +103,29 @@ class PreflightTest(unittest.TestCase):
             "excluded_refs": {"refs/notes/commits": notes, "refs/tags/v1.0": self.commits[0], "refs/tags/v2.0": annotated},
         })
         self.assertEqual(directory_fingerprint(self.source), before)
+
+    def test_refuses_signed_commits_unless_explicitly_excluded(self):
+        signed = sign_commit(self.source, self.commits[1], *PGP_SIGNATURE)
+        middle = self.commit_tree("Unsigned child", self.tree, signed)
+        both = sign_commit(self.source, self.commit_tree("Dual-signed child", self.tree, middle),
+                           *PGP_SIGNATURE, "gpgsig-sha256 -----BEGIN SSH SIGNATURE-----", " U1NIU0lH",
+                           " -----END SSH SIGNATURE-----")
+        self.assert_rejected(self.run_preflight(both), f"Commit {signed} is signed (gpgsig)", "--exclude-signatures")
+
+        before = directory_fingerprint(self.source)
+        result = self.run_preflight(both, None, "--exclude-signatures")
+        self.assertEqual(result.returncode, 0, result.stderr)
+        self.assertEqual(json.loads(result.stdout), {
+            "tip": both, "commits": [self.commits[0], signed, middle, both], "excluded_signatures": [signed, both],
+        })
+        self.assertEqual(directory_fingerprint(self.source), before)
+
+        twice = sign_commit(self.source, self.commits[1], *PGP_SIGNATURE, *PGP_SIGNATURE)
+        self.assert_rejected(self.run_preflight(twice, None, "--exclude-signatures"), "duplicate Git header 'gpgsig'")
+        stray = sign_commit(self.source, self.commits[1], "encoding ISO-8859-1", " continued")
+        self.assert_rejected(self.run_preflight(stray, None, "--exclude-signatures"), "header 'encoding'")
+        orphan = sign_commit(self.source, self.commits[1], " continuation without a signature")
+        self.assert_rejected(self.run_preflight(orphan, None, "--exclude-signatures"), "header ''")
 
     def test_reports_package_version(self):
         from git2lore import __version__
