@@ -16,4 +16,4 @@ The checked-in workflow (`.github/workflows/checks.yml`) targets Windows x64 (`w
 
 For a larger local workload, set `GIT2LORE_STRESS=1` alongside `GIT2LORE_LORE_CLI` and run `python -B -m unittest discover -s tests -v -k streams_large`. The stress case includes a 64 MiB executable Git blob, a 48 MiB LFS payload and over a thousand paths. Reserve temporary disk space for the fixture, Lore store and readback.
 
-The owner has confirmed the package name `git2lore`, the MIT license, the author `Mahdi Zaied` and the source URL `https://github.com/Mahdizaied1/git2lore`. Publication requires a public repository and explicit approval for any push, upload or announcement.
+Package identity: `git2lore` (MIT, author `Mahdi Zaied`, source `https://github.com/Mahdizaied1/git2lore`). Tag and publish only after hosted Windows and Ubuntu checks pass.

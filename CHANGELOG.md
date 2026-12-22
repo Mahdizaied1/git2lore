@@ -4,7 +4,7 @@ All notable changes to `git2lore` are documented in this file.
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and versioning follows [PEP 440](https://peps.python.org/pep-0440/).
 
-## [0.1.0a1] — Unreleased local public alpha candidate
+## [0.1.0a1] — 2026-12-22 (Alpha)
 
 ### Added
 - **Offline Git-to-Lore migration** (`git2lore migrate`) pinned to `lore-vcs==0.16.0` and standalone Lore CLI `0.16.0+3224`, supporting:
@@ -19,17 +19,17 @@ The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and
 - **Explicit exclusion controls and lossless archival sidecar** (`--exclude-tags`, `--exclude-notes`, `--exclude-signatures`, `--exclude-other-refs`, `--archive-excluded`).
 - **Interrupted migration recovery** (`migrate --resume --lore <lore-cli>`) with OS-released output lock, prefix verification, and non-destructive failure guidance.
 - **Built-in pinned binary downloader** (`git2lore fetch-lore [--server] --output <path>`) with SHA-256 verification.
-- **Experimental remote migration** (`--remote-url`, `--ca-cert`, `--identity`, `--auth-mode`, `--access-token-file`, `--identity-token-file`, `--remote-retries`, `--remote-retry-delay`) with local pre-push verification, secret redaction, token-file rotation, bounded retries on transient errors, and fresh independent remote clone verification. Marked experimental because upstream `loreserver 0.16.0` has known crash-durability limitations (`#290`, `#289`).
+- **Experimental remote migration** (`--remote-url`, `--ca-cert`, `--identity`, `--auth-mode`, `--access-token-file`, `--identity-token-file`, `--remote-retries`, `--remote-retry-delay`) with local pre-push verification, secret redaction, token-file rotation, bounded retries on transient errors, and fresh independent remote clone verification. Marked experimental because upstream `loreserver 0.16.0` has known crash-durability limitations (`EpicGames/lore#290`, `EpicGames/lore#289`).
 - **Reproducible game demo** (`demo/`): copyright-free `Starfield Dodger` game with Windows PowerShell and Ubuntu Bash scripts that install from the wheel, fetch the pinned Lore CLI, migrate, verify, confirm source immutability, and continue native Lore development.
 - **Structured stderr progress reporting** (`--progress` / `--quiet`) keeping `stdout` pure JSON.
 
 ### Fixed
-- Clean, actionable error reporting in `migrate --resume` when an interrupted or damaged `.lore/` store cannot be opened (e.g., upstream `#187` 0-byte `level.pending`), without mutating private `.lore/` files.
-- Structured JSON `status: "fail"` responses (exit 1) with secret redaction in `verify` when Lore CLI fails on damaged offline stores, thin clones missing historical bytes (`#251`), or lost remote repositories/pushes (`#290`).
+- Clean, actionable error reporting in `migrate --resume` when an interrupted or damaged `.lore/` store cannot be opened (e.g., upstream `EpicGames/lore#187` 0-byte `level.pending`), without mutating private `.lore/` files.
+- Structured JSON `status: "fail"` responses (exit 1) with secret redaction in `verify` when Lore CLI fails on damaged offline stores, thin clones missing historical bytes (`EpicGames/lore#251`), or lost remote repositories/pushes (`EpicGames/lore#290`).
 - Actionable verification error messages distinguishing post-migration native Lore branch advancement from unexpected Git divergence.
 - Linux `.tar.gz` extraction fix in `fetch-lore` (`PurePosixPath(item.name).name`).
 
 ### Known limitations
 - macOS support is deferred and untested in `0.1.0a1`.
-- Symbolic links (`120000`, upstream `#291`), submodules (`160000`), octopus merges (3+ parents), multiple independent root commits, non-UTF-8 paths/metadata, Windows-reserved filenames, and Unicode normalization-only renames are explicitly refused.
+- Symbolic links (`120000`, upstream `EpicGames/lore#291`), submodules (`160000`), octopus merges (3+ parents), multiple independent root commits, non-UTF-8 paths/metadata, Windows-reserved filenames, and Unicode normalization-only renames are explicitly refused.
 - Remote migration is experimental; external production servers, public WebPKI CAs, and client-certificate mTLS are not validated/supported on Lore `0.16.0`.

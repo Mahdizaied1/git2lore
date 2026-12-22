@@ -17,6 +17,8 @@ This self-contained, offline demonstration lets you try `git2lore` end to end wi
 
 ## Run it yourself
 
+Download the wheel from GitHub Releases, or build one locally from a checkout first with `python -m build --wheel`.
+
 ### Windows (PowerShell)
 
 ```powershell

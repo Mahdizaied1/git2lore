@@ -10,7 +10,7 @@
 
 Please do **not** open a public issue containing exploit details, credentials, or private repository data.
 
-Report security issues privately to the maintainer via GitHub Security Advisories at <https://github.com/Mahdizaied1/git2lore/security/advisories/new> (once the repository is published) or wait for the maintainer's published contact channel on the repository profile.
+Report security issues privately to the maintainer via GitHub Security Advisories at <https://github.com/Mahdizaied1/git2lore/security/advisories/new>.
 
 Please include:
 - A concise description of the issue and potential impact.
