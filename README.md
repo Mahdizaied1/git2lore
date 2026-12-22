@@ -1,35 +1,61 @@
 # git2lore
 
-git2lore recreates a selected Git history in a new, local, offline [Lore](https://github.com/EpicGames/lore) repository—with zero third-party runtime dependencies in its core package and independent revision-by-revision verification through the standalone Lore CLI.
+[![CI](https://github.com/Mahdizaied1/git2lore/actions/workflows/checks.yml/badge.svg)](https://github.com/Mahdizaied1/git2lore/actions/workflows/checks.yml)
+[![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](https://github.com/Mahdizaied1/git2lore/blob/main/LICENSE)
+[![Python 3.12+](https://img.shields.io/badge/Python-3.12%2B-3776AB.svg)](https://github.com/Mahdizaied1/git2lore/blob/main/pyproject.toml)
+[![Status: Alpha (0.1.0a1)](https://img.shields.io/badge/Status-Alpha%20(0.1.0a1)-orange.svg)](https://github.com/Mahdizaied1/git2lore/blob/main/CHANGELOG.md)
+
+**Verified, offline Git-to-[Lore](https://github.com/EpicGames/lore) history migration with zero third-party runtime dependencies in its core package.**
+
+`git2lore` recreates your selected Git history inside a new local Lore repository while leaving the source Git repository completely untouched. It refuses unsupported Git features instead of dropping them silently, and independently verifies every migrated revision through the standalone Lore CLI.
 
 > **Status (`0.1.0a1`):** Offline migration and independent verification are validated on Windows x64 and Ubuntu 24.04 x64 (pinned to Lore `0.16.0`). Remote server migration (`--remote-url`) is **experimental** due to upstream `loreserver 0.16.0` crash-durability limitations ([`EpicGames/lore#290`](https://github.com/EpicGames/lore/issues/290), [`EpicGames/lore#289`](https://github.com/EpicGames/lore/issues/289)). macOS is deferred and untested.
 
-Keep your source Git repository intact: `git2lore` never modifies it, refuses unsupported Git features instead of dropping them silently, and records any explicitly excluded tags, notes, signatures, or non-branch refs.
+## Key capabilities
 
-## Try the reproducible game demo (`Starfield Dodger`)
+- **Native branch preservation:** Migrates every local branch (`--all-branches`), shared-tip aliases, optional read-only remote-tracking branches (`--include-remote`), and internal `git2lore-<commit>` lines for deleted merged branches.
+- **Ordered two-parent merges:** Recreates native Lore merge revisions with exact first- and second-parent ordering.
+- **Offline Git LFS resolution:** Resolves Git LFS v1 pointers from the local LFS cache (including `lfs.storage`), verifies size and SHA-256 digests, and records pointer provenance in `mapping.json` without network fetches.
+- **Offline-first migration:** Writes 100% of historical bytes into a self-contained local Lore store, streaming payloads larger than 8 MiB through temporary files.
+- **Independent verification:** `git2lore verify` reads a temporary copy of the Lore store using the standalone Lore CLI (`0.16.0+3224`)—checking every revision, parent chain, branch tip, path, byte, executable mode, metadata header, LFS payload, and optional sidecar.
+- **Fail-closed safety & lossless sidecar:** Refuses unsupported features explicitly and records excluded tags, notes, signatures, or non-branch refs—with optional lossless archival under `excluded-archive/` (`--archive-excluded`).
 
-No game project, Lore repository, or Lore server required. Run our self-contained, copyright-free game demo to see `git2lore` install from the wheel, download the pinned Lore CLI, migrate a multi-branch/LFS repository, verify every revision, prove source immutability, and continue native development in Lore:
+## How it works
 
-- Windows PowerShell: `.\demo\run_demo.ps1 -WheelPath .\dist\git2lore-0.1.0a1-py3-none-any.whl`
-- Ubuntu / Linux Bash: `./demo/run_demo.sh --wheel ./dist/git2lore-0.1.0a1-py3-none-any.whl`
+```text
++---------------------------+        +-----------------------------------+
+|  Source Git Repository    |        |  Output Directory (new path)      |
+|  (read-only, unchanged)   |        |                                   |
++-------------+-------------+        |  - plan.json                      |
+              |                      |  - lore/  (native Lore store)     |
+              | 1. preflight         |  - mapping.json (Git <-> Lore)    |
+              | 2. migrate           |  - excluded-archive/ (optional)   |
+              v                      +-----------------+-----------------+
++---------------------------+                          ^
+|         git2lore          |  writes via              |
+|  (preflight -> migrate)   +--------------------------+
+|   uses lore-vcs 0.16.0    |                          |
++-------------+-------------+                          |
+              |                                        |
+              | 3. verify (temp copy via standalone    |
+              |    Lore CLI 0.16.0+3224)               |
+              +----------------------------------------+
+                                 |
+                                 v
+                  JSON verification report (pass/fail)
+```
 
-Use the wheel attached to the GitHub release, or build one locally from a checkout first with `python -m build --wheel`.
+## Quick start
 
-See [`demo/README.md`](demo/README.md) and captured outputs in [`demo/evidence/`](demo/evidence/).
+### Requirements
 
-![Starfield Dodger git2lore demo capture](demo/evidence/starfield_demo.gif)
+- Python 3.12+ and Git 2.43+ on `PATH`.
+- `lore-vcs==0.16.0` (installed by the `[lore]` extra; Linux wheels require glibc 2.39+).
+- Standalone Lore CLI `0.16.0+3224` (downloaded and SHA-256-verified by `git2lore fetch-lore`).
 
-## Requirements
+### 1. Install in a Python 3.12 virtual environment
 
-- Python 3.12 or newer and Git 2.43 or newer on `PATH`.
-- For `migrate`: the Lore Python SDK `lore-vcs==0.16.0`, installed by the `lore` extra. Its Linux wheels need glibc 2.39 or newer.
-- For `verify`, `migrate --resume`, and `--remote-url`: the standalone Lore CLI, build `0.16.0+3224`, from the [Lore v0.16.0 release](https://github.com/EpicGames/lore/releases/tag/v0.16.0). Run `git2lore fetch-lore --output <new-path>` (works from a wheel install, sdist, or source checkout) to download it and verify its pinned SHA-256.
-
-macOS has not been validated.
-
-## Installation
-
-Always install inside a dedicated Python 3.12 virtual environment. On Windows, prefer the `py -3.12` launcher (because bare `python` on `PATH` may point to an older Python installation).
+Use the wheel from the GitHub release, or build one from a checkout with `python -m build --wheel`. On Windows, prefer `py -3.12` so an older `python` on `PATH` is not selected.
 
 Windows (PowerShell):
 
@@ -41,7 +67,7 @@ git2lore --version
 git2lore fetch-lore --output .\lore.exe
 ```
 
-Linux (bash):
+Linux (Bash):
 
 ```bash
 python3.12 -m venv .venv
@@ -51,9 +77,7 @@ git2lore --version
 git2lore fetch-lore --output ./lore
 ```
 
-For disposable local server testing, `git2lore fetch-lore --server --output <new-path>` downloads the pinned SHA-256-verified `loreserver 0.16.0` binary (the legacy `python scripts/fetch_lore.py` wrapper remains available in source checkouts and sdists).
-
-## Usage
+### 2. Preflight, migrate, and verify
 
 ```text
 git2lore preflight --source <git-repo> --tip main --all-branches
@@ -61,88 +85,66 @@ git2lore migrate   --source <git-repo> --tip main --output <new-dir> --all-branc
 git2lore verify    --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> --all-branches --archive-excluded --exclude-tags
 ```
 
-`--source` is the repository root (a worktree root or a bare repository). `--output` must be a new path outside the repository, its Git directories, its worktrees and its Git LFS storage. `preflight` performs every source check in one pass—listing all detected exclusions and unsupported conditions together with suggested flags—and prints the plan as JSON without writing anything. Use the resolved commit ID it reports as `--tip` to pin the same input in later runs.
+- `--source` is a worktree root or bare repository; `--output` must be a new path outside the source repository, its Git dirs, worktrees, and LFS storage.
+- `preflight` checks the entire selected history without writing anything and prints the plan plus any exclusions or unsupported conditions as JSON.
+- `migrate` writes `plan.json`, `lore/`, and `mapping.json` (plus optional `excluded-archive/`).
+- `verify` exits `0` only if every revision, path, byte, mode, metadata entry, branch tip, and mapping entry matches—and exits `1` on any mismatch or native branch advancement.
+- Pass identical selection and exclusion flags to all three commands. Use `--progress` for stderr stage updates or `--quiet` to suppress them.
 
-`migrate` writes `plan.json`, then `lore/` (the Lore repository), and finally `mapping.json`, which maps each Git commit to its Lore revision. `verify` works on a temporary copy of the Lore store and prints a JSON report. It exits with status 1 if any revision, path, byte, mode, metadata entry, branch tip or mapping entry differs—and explains when a destination branch has advanced past the migrated revision with native Lore commits. Pass the same selection options (`--tip`, `--all-branches`, `--include-remote`, `--exclude-tags`, `--exclude-notes`, `--exclude-signatures`, `--exclude-other-refs`, `--archive-excluded`) to all three commands. Linear mode migrates one selected tip and refuses a repository that has more than one local branch, so another branch cannot be dropped unnoticed. Use `--all-branches` to migrate every local branch.
+## Try the authentic demo (`Starfield Dodger`)
 
-### Local versus remote-tracking branches
+No game project, Lore repository, or Lore server required. Our self-contained, copyright-free Python demo installs `git2lore` from the wheel, downloads the pinned Lore CLI, migrates a multi-branch/LFS repository, verifies every revision, proves source immutability, and commits a new feature (`v0.3.0`) natively in Lore:
 
-A fresh `git clone` typically creates only one local branch (for example `main` or `master`), leaving other upstream branches under `refs/remotes/origin/*`. You have three explicit choices:
+- Windows (PowerShell): `.\demo\run_demo.ps1 -WheelPath .\dist\git2lore-0.1.0a1-py3-none-any.whl`
+- Ubuntu / Linux (Bash): `./demo/run_demo.sh --wheel ./dist/git2lore-0.1.0a1-py3-none-any.whl`
 
-- **Migrate them read-only without modifying Git:** pass `--all-branches --include-remote origin` (and `--exclude-other-refs` for `origin/HEAD` or other refs). git2lore includes every non-symbolic `refs/remotes/origin/<branch>` alongside local branches, refuses divergent local/remote tips or name collisions, and leaves the source Git repository unchanged.
-- **Create local tracking branches first:** run `git branch <name> origin/<name>` in the clone if you prefer to choose individual branches locally.
-- **Omit them explicitly:** pass `--exclude-other-refs` to record their names and target IDs in `plan.json` and `mapping.json`.
+![Starfield Dodger git2lore demo capture](https://raw.githubusercontent.com/Mahdizaied1/git2lore/main/demo/evidence/starfield_demo.gif)
 
-To continue an interrupted migration, rerun `migrate` with the same options plus `--resume --lore <lore-cli>`. Resume verifies the revisions already written before appending and preserves their Lore IDs. If the plan exists and the Lore directory is empty, it can initialize the store and continue. A changed plan or divergent store is refused. If the store was partially initialized and cannot be read, keep the directory for diagnosis and start again with a fresh `--output`.
+See [`demo/README.md`](https://github.com/Mahdizaied1/git2lore/blob/main/demo/README.md) and captured outputs in [`demo/evidence/`](https://github.com/Mahdizaied1/git2lore/tree/main/demo/evidence).
 
-### Offline vs. remote migration (experimental)
+## Supported vs. unsupported at a glance
 
-| Mode | Recommended? | Durability & verification notes |
-| --- | --- | --- |
-| **Offline local (`migrate` → `verify`)** | **Yes (primary)** | Writes 100% of historical revision bytes into a self-contained local Lore store. Unaffected by server flush delays or thin-clone missing history (`EpicGames/lore#251`). |
-| **Remote server (`--remote-url`)** | **Experimental** | Writes and verifies the full graph locally before pushing, then verifies via a fresh remote clone. Upstream `loreserver 0.16.0` can lose acknowledged pushes/repositories if killed before `flush_delay_seconds` elapses ([`EpicGames/lore#290`](https://github.com/EpicGames/lore/issues/290), [`EpicGames/lore#289`](https://github.com/EpicGames/lore/issues/289)). Keep the verified local output as your durable copy. |
-
-Pass `--remote-url <url>` (for example `grpcs://127.0.0.1:50051/my-repo`) and `--lore <lore-cli>` to `migrate` to create a fresh remote-bound Lore repository, write and independently verify the complete graph locally before any push, and publish each branch without `--force`. Supported URL schemes are `lore`, `lores`, `grpc` and `grpcs` (empirically supported by `lore 0.16.0+3224`); embedded credentials, query/fragment components and multi-segment paths are refused. Existing remote repositories and divergent remote branches are refused without overwriting.
-
-Authentication and TLS settings are supplied without placing secret values on the command line or writing them into `plan.json` or `mapping.json`:
-
-- **TLS trust bundle:** `--ca-cert <pem-file>` (or `SSL_CERT_FILE`) configures trusted CA certificates for `grpcs://` and `lores://` connections.
-- **Tokens and rotation:** set `LORE_ACCESS_TOKEN` / `LORE_IDENTITY_TOKEN`, or pass `--access-token-file <path>` / `--identity-token-file <path>`. Sending tokens over plaintext `grpc://` or `lore://` to non-loopback hosts is refused. Active token values are redacted from error output. Token files are proactively re-read before each branch push and on auth errors (`errorCode` 16/17), retrying only when the file contents changed.
-- **Transient retries:** `--remote-retries N` (default `3`) and `--remote-retry-delay SECONDS` (default `1.0`) apply bounded exponential backoff (capped at `10.0` s) to transient transport errors while never retrying permanent errors, TLS failures or destination conflicts. On push retry, `migrate` re-checks remote branch state to skip branches that landed before a disconnect.
-- **Identity, mode and isolated OIDC login:** optional `--identity <name>` and `--auth-mode auto|grpc|oidc` (or `LORE_AUTH_MODE`). Credentials stored by `lore auth login` can be reused by both CLI and SDK; for headless/isolated runs without touching OS keyrings, set `LORE_AUTH_STORE=fallback` and `LORE_AUTH_PATH=<private-path>` (issued JWTs must include a `root_domains` claim matching the server host). Client-certificate mTLS is not supported by Lore `0.16.0` CLI/SDK (`verify_client_certs` is server-internal only).
-
-Non-loopback cross-OS `grpcs://` and `lores://` TLS+JWT migration and verification have been validated between Windows x64 and Ubuntu 24.04 x64 (WSL2) using synthetic certificates and tokens; external production servers and public WebPKI CAs remain untested.
-
-To verify against the server using a fresh independent clone (never reading the writer's local `lore/` directory), pass the same `--remote-url` (and TLS/auth options if needed) to `verify`:
-
-```text
-git2lore migrate --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> \
-  --remote-url grpcs://127.0.0.1:50051/my-repo --ca-cert ./ca.pem --access-token-file ./token.txt --progress
-git2lore verify  --source <git-repo> --tip main --output <new-dir> --lore <lore-cli> \
-  --remote-url grpcs://127.0.0.1:50051/my-repo --ca-cert ./ca.pem --access-token-file ./token.txt --progress
-```
-
-Pass `--progress` to emit throttled stage updates to `stderr` while keeping `stdout` pure JSON (automatic on interactive TTYs), or `--quiet` to suppress them.
-
-To resume an interrupted local write or interrupted branch push, rerun `migrate` with the same options plus `--resume`. Only remote branches that are empty or already at the exact target revision are skipped or updated. To download the pinned `loreserver` binary (`0.16.0`) for disposable local testing, run `git2lore fetch-lore --server --output <new-path>`.
-
-## What is migrated
-
-| Git feature | Behavior |
+| Migrated natively | Refused or explicitly excludable |
 | --- | --- |
-| Linear history ending at `--tip` | Migrated to Lore branch `main` |
-| `--all-branches`: every local branch tip and its ancestors | Migrated with original branch names, shared-tip aliases and exact two-parent merge order. Merged lines whose branch was deleted get internal `git2lore-<commit>` branches |
-| Regular files (`100644`) and executable files (`100755`) | Migrated with Lore modes `0o644` and `0o755`, including mode-only changes. Windows has no executable bit, so a Windows checkout of the Lore repository does not mark the files executable, but the mode is still stored |
-| Directories, empty files, binary contents | Migrated byte for byte, including a file replaced by a directory or the reverse |
-| Case-only file and directory renames | Recreated with native Lore tree moves. Contents and modes can change in the same revision |
-| Commit message, author, committer, both dates and UTC offsets, original commit ID | Lore `message`, `created-by`, `committed-by` and timestamp (committer time in milliseconds), plus `git-commit`, `git-author` and `git-committer` metadata holding the raw headers |
-| Git LFS v1 pointers whose payload is in the local LFS cache (including `lfs.storage`) | The payload is migrated after size and SHA-256 checks. The pointer is recorded in `mapping.json`. git2lore never fetches from the network |
+| Linear history (`--tip`) or all local branches (`--all-branches`) | Symlinks (`120000`), submodules (`160000`) |
+| Optional read-only remote-tracking branches (`--include-remote`) | Octopus merges (3+ parents), multi-root graphs, merges in linear mode |
+| Exact two-parent merge order and shared-tip aliases | Shallow clones, `info/grafts`, `refs/replace/*` |
+| Regular (`100644`) & executable (`100755`) modes, case-only renames, file↔directory replacements | Non-UTF-8 paths/metadata, Windows-invalid names, `.git`/`.lore` segments, case/Unicode-norm collisions |
+| Author/committer metadata, dates/UTC offsets, raw headers, `git-commit` ID | Tags, notes, GPG signatures, other refs, detached worktrees *(excludable via flags & optional `--archive-excluded` sidecar)* |
+| Local Git LFS v1 payloads (size & SHA-256 verified) | Missing/corrupt LFS payloads, LFS pointer extensions |
 
-## What is refused or excluded
+Full details—including local vs. remote-tracking branch options and the `--archive-excluded` sidecar layout—live in [`docs/compatibility.md`](https://github.com/Mahdizaied1/git2lore/blob/main/docs/compatibility.md).
 
-git2lore checks the whole selected history before it creates any output, and stops with an explanation when it finds any of the following:
+## Offline vs. remote migration & recovery
 
-- Symbolic links (`120000`) and submodules (`160000`).
-- Commits with headers other than `tree`, `parent`, `author` and `committer`, such as `encoding` and `mergetag`. Signed commits are refused unless excluded, as described below.
-- Merges in linear mode, octopus merges (three or more parents), and in `--all-branches` mode, more than one root commit.
-- Shallow clones, `info/grafts` and `refs/replace/*`.
-- Non-UTF-8 paths or metadata, names that are invalid or reserved on Windows, `.git` or `.lore` path components, case-insensitive path collisions and Unicode normalization-only renames.
-- Missing or corrupt LFS payloads and LFS pointer extensions.
-- **Git tags (`refs/tags/*`) and Git notes (`refs/notes/*`).** Lore `0.16.0` has no tag or notes concept, so they cannot be migrated. git2lore refuses a repository that has any, unless you pass `--exclude-tags` and/or `--exclude-notes`. With those options, every excluded ref name and the object it pointed to are recorded under `excluded_refs` in the preflight output, `plan.json` and `mapping.json`. `verify` checks that the record still matches the source. Commit messages never include note text.
-- **Signed commits (`gpgsig` and `gpgsig-sha256` headers),** including the merge commits GitHub creates from its web interface. A Git signature covers the exact Git commit object, which Lore does not reproduce, so it cannot be carried over meaningfully. git2lore refuses signed commits unless you pass `--exclude-signatures`. The signed commits are then migrated without their signatures and listed under `excluded_signatures` in the preflight output, `plan.json` and `mapping.json`. Each Lore revision still holds the original commit ID in `git-commit`, so the signature can be checked in the Git repository. `verify` independently finds the signed commits again and checks the list.
-- **Other refs,** including remote-tracking branches (`refs/remotes/*`), the stash (`refs/stash`), `refs/pull/*`, and root refs such as `ORIG_HEAD` and `FETCH_HEAD`. These are refused unless you pass `--exclude-other-refs`. With that option, the ref names and target IDs are recorded under `excluded_refs` together with any excluded tags and notes. A single target is a string. Multiple `FETCH_HEAD` or `MERGE_HEAD` targets are stored as an ordered list. `verify` and `--resume` check that the record still matches the source.
-- **Detached worktrees** whose HEAD commit is outside the selected graph. Give the commit a branch and use `--all-branches`, select that commit directly when it is linear, or explicitly exclude it with `--exclude-other-refs`. Excluded targets are recorded under `detached HEAD`. A detached HEAD already in the selected graph needs no exclusion.
-- **Optional non-native archival sidecar (`--archive-excluded`):** pass `--archive-excluded` to `migrate` to save excluded refs and signed commit objects losslessly into `<output>/excluded-archive/` (`README.txt`, `objects/<oid>.raw`, `excluded-refs.bundle` for commit-ish `refs/*`, and `manifest.json` with `native_lore_history: false` and SHA-256 digests). This sidecar is strictly separate from native Lore history and is never created empty when nothing was excluded. Pass `--archive-excluded` to `verify` to enforce exact manifest, raw-object, bundle and extra-file checks. Toggling `--archive-excluded` during `--resume` is refused.
+| Mode | Recommended? | Notes |
+| --- | --- | --- |
+| **Offline local** | **Yes (primary)** | Self-contained store; unaffected by server flush delays or thin clones ([`EpicGames/lore#251`](https://github.com/EpicGames/lore/issues/251)). |
+| **Remote (`--remote-url`)** | **Experimental** | Verifies locally before pushing and checks via fresh clone; keep local output as durable copy ([`EpicGames/lore#290`](https://github.com/EpicGames/lore/issues/290), [`EpicGames/lore#289`](https://github.com/EpicGames/lore/issues/289)). See [`docs/remote-migration.md`](https://github.com/Mahdizaied1/git2lore/blob/main/docs/remote-migration.md). |
 
-Not migrated, and not treated as history: reflogs, hooks, configuration, the index and uncommitted working-tree changes. git2lore reads committed Git objects only.
+**Interrupted migrations:**
+- **Stopped before or after Lore initialization** (e.g., flushed revisions, pending aliases, or interrupted remote pushes): rerun `migrate` with the exact same options plus `--resume --lore <lore-cli>`. Already-persisted revisions are verified and preserved.
+- **Failed initialization or damaged `.lore/` store** (e.g., OS kill mid-`repository_create` before Lore writes its anchor branch, or truncated store files): `git2lore` refuses safely without touching `.lore/`. Keep the directory for diagnosis and **start a fresh migration with a new `--output` directory**.
 
-## Resource use
+See [`docs/recovery.md`](https://github.com/Mahdizaied1/git2lore/blob/main/docs/recovery.md) for the full recovery matrix, verified test coverage, and resource tuning.
 
-Payloads larger than 8 MiB are streamed through temporary files and Lore's file-backed upload. During migration, repeated Git blob IDs reuse the stored Lore address, `revision_tree_add` calls are batched per directory depth, and small non-LFS blobs (up to 8 MiB each, 16 MiB per batch) are prefetched via `git cat-file --batch`. `verify` batches uncached Git blob reads and hashes the batch in chunks, and for offline histories of 8 or more commits reuses an isolated ephemeral `lore service` session on a private temporary socket (falling back cleanly to per-command execution if startup fails, and always stopping the service on exit). It needs temporary disk space for a copy of the Lore store (or a fresh clone for `--remote-url`), the largest materialized snapshot and one blob batch. Git and Lore CLI calls time out after 60 seconds by default. Pass `--command-timeout <seconds>` to raise the limit for a large repository or slow storage. A timed-out run retains partial output for diagnosis or `--resume`.
+## Documentation
+
+| Guide | What it covers |
+| --- | --- |
+| [`docs/compatibility.md`](https://github.com/Mahdizaied1/git2lore/blob/main/docs/compatibility.md) | Full migration matrix, remote-tracking branches, exclusions, `--archive-excluded` sidecar |
+| [`docs/recovery.md`](https://github.com/Mahdizaied1/git2lore/blob/main/docs/recovery.md) | `--resume` semantics, failed-init fresh-start rules, recovery tests, performance tuning |
+| [`docs/remote-migration.md`](https://github.com/Mahdizaied1/git2lore/blob/main/docs/remote-migration.md) | Experimental `--remote-url`, TLS/CA, token rotation, OIDC, retries, `loreserver` testing |
+| [`demo/README.md`](https://github.com/Mahdizaied1/git2lore/blob/main/demo/README.md) | Reproducible `Starfield Dodger` game migration demo & evidence |
+| [`LEARNING.md`](https://github.com/Mahdizaied1/git2lore/blob/main/LEARNING.md) | Architecture walkthrough and code paths |
+| [`CHANGELOG.md`](https://github.com/Mahdizaied1/git2lore/blob/main/CHANGELOG.md) | Release history |
+| [`CONTRIBUTING.md`](https://github.com/Mahdizaied1/git2lore/blob/main/CONTRIBUTING.md) | Contribution guidelines |
+| [`SECURITY.md`](https://github.com/Mahdizaied1/git2lore/blob/main/SECURITY.md) | Vulnerability reporting policy |
+| [`RELEASING.md`](https://github.com/Mahdizaied1/git2lore/blob/main/RELEASING.md) | Release build and validation checklist |
 
 ## Development
 
-From a checkout with the `lore` extra installed:
+From a checkout with the `[lore]` extra installed:
 
 ```text
 git2lore fetch-lore --output <new-cli-path>
@@ -151,11 +153,7 @@ GIT2LORE_LORE_CLI=<new-cli-path> GIT2LORE_LORE_SERVER=<new-server-path> python -
 python -B experiments/phase0/test_phase0.py --lore <new-cli-path>
 ```
 
-Set `GIT2LORE_STRESS=1` to enlarge the large-payload test to a 64 MiB Git blob, a 48 MiB LFS payload and over a thousand paths. The integration tests create disposable repositories and fingerprint them to show that the Git source and finished Lore output are not modified. `RELEASING.md`, `LEARNING.md` and `experiments/phase0/README.md` in the source distribution describe the release checks, the code paths and the original feasibility experiment.
-
-Source and issues: [github.com/Mahdizaied1/git2lore](https://github.com/Mahdizaied1/git2lore).
-
-See [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECURITY.md`](SECURITY.md), and [`demo/README.md`](demo/README.md) for release history, contribution rules, security reporting, and the reproducible game demo.
+Set `GIT2LORE_STRESS=1` to run the large-payload stress test (64 MiB Git blob, 48 MiB LFS payload, 1,000+ paths). Source and issues: [github.com/Mahdizaied1/git2lore](https://github.com/Mahdizaied1/git2lore).
 
 ## Acknowledgments
 
@@ -163,4 +161,4 @@ See [`CHANGELOG.md`](CHANGELOG.md), [`CONTRIBUTING.md`](CONTRIBUTING.md), [`SECU
 
 ## License
 
-MIT, copyright Mahdi Zaied. Lore and `lore-vcs` are separate projects by Epic Games, distributed under their own licenses. git2lore is not affiliated with or endorsed by Epic Games.
+MIT, copyright Mahdi Zaied. Lore and `lore-vcs` are separate projects by Epic Games, distributed under their own licenses. `git2lore` is not affiliated with or endorsed by Epic Games.
