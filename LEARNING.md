@@ -1,6 +1,6 @@
 # git2lore study guide
 
-Use this guide to explain, debug and maintain the completed components. Autonomous Development Mode keeps the guide current as algorithms and tests land. Exercises use disposable fixtures. [Phase 0 setup and commands](experiments/phase0/README.md)
+Use this guide to explain, debug and maintain the implemented components. Exercises use disposable fixtures. [Phase 0 setup and commands](experiments/phase0/README.md)
 
 ## Reference roadmap
 
@@ -12,10 +12,10 @@ Use Git internals and the Phase 0 limits during preflight. Bring in the Lore mod
 | **2. Lore architecture and its revision model** | Offline repository and instance, disk-backed content store, revision tree, branch tip, revision numbers and hashes. Trace the relationship between stored bytes, content addresses and tree nodes. | Draw the reference chain for a Lore file, then inspect a fixture branch and revision with the CLI. [Experiment guide](experiments/phase0/README.md) · [Lore writer](git2lore/lore_writer.py) |
 | **3. Lore SDK and native API** | Python package version versus native library build, typed arguments and events, handle lifetimes and the relationship between the Python API and the released C API. | Trace `require_sdk_version`, `one_event`, `open_store`, `load_tree` and `store_blob`. Run the one-file smoke test and identify where each handle closes. [Lore writer](git2lore/lore_writer.py) · [Smoke test](experiments/phase0/smoke.py) |
 | **4. The Phase 0 migration algorithm** | Enumerate the three commits from oldest to newest, read committed snapshots and metadata, diff consecutive path/byte maps, apply deletes, adds and edits on one open Lore tree, and commit each result. Track the Git-to-Lore mapping and source fingerprint. | Predict the operations for revisions 2 and 3. Run the migration and inspect `mapping.json`. [Migration entry point](experiments/phase0/migrate_fixture.py) · [Tree updates](git2lore/lore_writer.py) |
-| **5. Metadata preservation** | Git authors versus committers, raw identity headers, epoch seconds versus milliseconds, UTC offsets, complete messages and the original Git object ID. Explain the native timestamp and the custom metadata fields. | Compare one raw Git commit with Lore `revision info`. Account for both dates and offsets. [Git metadata parser](experiments/phase0/git_fixture.py) · [Decision log](DECISIONS.md#d-006--git-metadata-mapping-for-the-linear-fixture-accepted) |
+| **5. Metadata preservation** | Git authors versus committers, raw identity headers, epoch seconds versus milliseconds, UTC offsets, complete messages and the original Git object ID. Explain the native timestamp and the custom metadata fields. | Compare one raw Git commit with Lore `revision info`. Account for both dates and offsets. [Git metadata parser](experiments/phase0/git_fixture.py) |
 | **6. Independent verification** | Discover history from the standalone Lore CLI, check parents and typed metadata, sync snapshots in a temporary copy, compare paths, raw bytes and regular-file modes, and cross-check the mapping and fingerprints. Identify the shared Git snapshot reader and the separate metadata extraction path. | Run the verifier and trace one result from the JSON report back to the Git and Lore reads. [Verifier](experiments/phase0/verify_fixture.py) · [CLI adapter](experiments/phase0/lore_cli.py) |
 | **7. Positive and negative tests** | What the one-file smoke test proves, which behaviors the full positive test exercises, and how the negative test ensures misleading data fails verification. | Run both integration tests. Trace how the negative case changes persisted bytes and a message and supplies a wrong mapping entry. Diagnose one mismatch using the error text and verifier code. [Smoke test](experiments/phase0/smoke.py) · [Integration tests](experiments/phase0/test_phase0.py) |
-| **8. Architectural limits and Phase 1 concepts** | Distinguish the three-commit Windows x64 fixture from general migration. Study linear-history selection, supported-input checks, unsupported Git modes and features, byte and path safety, isolated output, partial failures, resource limits and diagnostics. | Classify sample inputs as inside the evidence, unsupported by the probe, or still untested. Explain the scope and failure behavior of each proposed MVP component. [Project scope](PROJECT.md) · [Fixture limits](experiments/phase0/README.md#independent-verification) |
+| **8. Architectural limits and MVP concepts** | Distinguish the three-commit Windows x64 fixture from general migration. Study linear-history selection, supported-input checks, unsupported Git modes and features, byte and path safety, isolated output, partial failures, resource limits and diagnostics. | Classify sample inputs as inside the evidence, unsupported by the probe, or still untested. Explain the scope and failure behavior of each MVP component. [Fixture limits](experiments/phase0/README.md#independent-verification) |
 
 ## Module 1 lab
 
@@ -52,9 +52,9 @@ foreach ($commit in $commits) {
 2. Which blob IDs changed? What does that tell you about the file bytes and how Git stores snapshots?
 3. `remove.txt` is absent from the current checkout. How could `read_snapshot` still read its bytes from the first commit? Which kind of object stores the filename?
 
-## P1-01 preflight walkthrough
+## Preflight walkthrough
 
-The first increment of P1-01 checks the graph and tree entries for one explicitly selected Git tip. The CLI resolves the ref once and passes the pinned commit ID to the graph reader. A root has no parent, a linear commit has one, and a merge has multiple parents. The graph reader walks newest first so it can report the merge before encountering its divergent ancestors. The successful plan lists commits oldest first for a future writer. [CLI entry point](git2lore/__main__.py) · [Preflight implementation](git2lore/preflight.py)
+Preflight checks the graph and tree entries for one explicitly selected Git tip. The CLI resolves the ref once and passes the pinned commit ID to the graph reader. A root has no parent, a linear commit has one, and a merge has multiple parents. The graph reader walks newest first so it can report the merge before encountering its divergent ancestors. The successful plan lists commits oldest first for the writer. [CLI entry point](git2lore/__main__.py) · [Preflight implementation](git2lore/preflight.py)
 
 Run these commands from the project checkout after creating `$lessonRepo` in the lab.
 
@@ -92,7 +92,7 @@ $run = Join-Path ([IO.Path]::GetTempPath()) ('git2lore-mvp-' + [guid]::NewGuid()
 
 ## Suggested starting point
 
-Start with the Git object lab and use the historical-mode test to connect object traversal to production preflight. For current engineering progress, see [STATE.md](STATE.md).
+Start with the Git object lab and use the historical-mode test to connect object traversal to production preflight.
 
 ## Branches and merges
 
@@ -158,9 +158,16 @@ For TLS and authentication testing, `RemoteTlsAndAuthLoopbackTest` in [test_remo
 - **Fault proxy, OIDC store, server restarts, and mTLS limits:** `_FaultProxy` in [test_remote.py](tests/test_remote.py) is a stdlib TCP proxy that injects initial refusals (`refuse_first_n`) and per-chunk latency (`latency_s`). Live tests showed `loreserver 0.16.0` defaults `flush_delay_seconds = 10` (so hard-stopping before flush drops newly created repo catalog entries), `LORE_AUTH_STORE=fallback` + `LORE_AUTH_PATH` isolates OIDC credentials from OS keyrings (with JWT `root_domains` required by `lore auth login`), and `lore 0.16.0` CLI/SDK binaries contain no client-certificate mTLS options.
 - **Ephemeral `lore service` reuse (`lore_cli.py`):** for offline verification and recovery batches of at least 8 commits, `lore_service_session()` runs an isolated `lore service` on a temporary `LORE_SERVICE_SOCKET` (`LORE_USE_SERVICE=1`), falls back to per-command execution if startup fails, and always stops/reaps the process in `finally`. It is never used for online remote calls. Both `read_git()` and `lore_cli.py` pass `stdin=subprocess.DEVNULL` (when `payload is None`) so child processes never deadlock on inherited console stdin handles.
 
-## UAT usability improvements (`D-035`)
+## Onboarding and usability improvements
 
 - **Built-in `fetch-lore` (`git2lore/fetch_lore.py`):** exposes the pinned SHA-256-verified downloader directly as `git2lore fetch-lore --output <path> [--server]` so wheel-only users do not need a source checkout. `scripts/fetch_lore.py` delegates to it for compatibility.
 - **Single-pass preflight (`preflight.py`, `refs.py`, `git_source.py`):** `collect_preflight()` collects all ref exclusions, linear-mode branch issues, unexcluded signed commits, detached HEADs, and unsupported tree/header/blob errors before failing once with a numbered summary and `Suggested flags:` line.
 - **Read-only `--include-remote` (`graph.py`, `refs.py`):** merges non-symbolic `refs/remotes/<remote>/*` tips into the migration plan without touching the source Git repo, refusing divergent local/remote tips and collisions while still tracking `<remote>/HEAD` and other remotes under `excluded_refs`.
 - **Branch-advancement verification messages (`verify.py`):** `discover_revisions()` compares tip hashes against `mapping.json` so native post-migration Lore commits report which branch advanced past its migrated revision rather than only flagging a missing `git-commit` key.
+
+## Upstream Lore `0.16.0` reliability lessons and `Starfield Dodger` demo
+
+- **Why remote migration is marked Experimental (`#290`, `#289`):** `loreserver 0.16.0` acknowledges pushes before flushing store metadata to disk (`flush_delay_seconds`). Killing the server within that window loses the pushed revision (or the entire repo if `flush_delay_seconds = 0`). `git2lore` mitigates `#289` by writing and verifying the full graph locally offline before pushing, and detects lost remote state loudly during `verify --remote-url`, but cannot override server crash durability. Always keep the verified offline output as your durable copy.
+- **Why `git2lore` never trusts `lore repository verify` alone (`#251`):** a remote thin clone omits older revisions' file bytes, yet `lore --offline repository verify` still exits `0`. `git2lore verify` reads and SHA-256-verifies every historical revision independently—returning structured JSON `status: "fail"` if any historical byte is missing.
+- **Handling damaged local stores cleanly (`#187`):** Lore `0.16.0` closes the `level.pending` truncation window via temp-file + atomic rename, but pre-existing 0-byte `level.pending` files still block opening. `recovery.py` catches `RuntimeError` and explains not to edit `.lore/` manually, while `verify.py` converts store/remote CLI failures into structured JSON `status: "fail"` with redacted secrets.
+- **End-to-end game demo (`demo/`):** `create_starfield_demo.py`, `run_demo.ps1`, and `run_demo.sh` let anyone verify the complete workflow—fresh wheel install, live `git2lore fetch-lore`, preflight refusal, offline migration with `--archive-excluded`, independent `verify`, source SHA-256 immutability, game self-test before/after, and native Lore `v0.3.0` commit—without needing a pre-existing game project or Lore server.

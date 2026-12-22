@@ -16,11 +16,4 @@ The checked-in workflow (`.github/workflows/checks.yml`) targets Windows x64 (`w
 
 For a larger local workload, set `GIT2LORE_STRESS=1` alongside `GIT2LORE_LORE_CLI` and run `python -B -m unittest discover -s tests -v -k streams_large`. The stress case includes a 64 MiB executable Git blob, a 48 MiB LFS payload and over a thousand paths. Reserve temporary disk space for the fixture, Lore store and readback.
 
-## Public Repository Hygiene
-
-Before pushing to the public GitHub repository (`https://github.com/Mahdizaied1/git2lore`), note the distinction between public project files and internal multi-agent coordination documents:
-
-- **Public package & repository files (keep):** `git2lore/`, `tests/`, `demo/`, `experiments/phase0/`, `scripts/`, `.github/workflows/checks.yml`, `pyproject.toml`, `MANIFEST.in`, `LICENSE`, `README.md`, `CHANGELOG.md`, `CONTRIBUTING.md`, `SECURITY.md`, `RELEASING.md`, `LEARNING.md`, `RELEASE_READINESS.md`, `USER_ACCEPTANCE_TEST.md`.
-- **Internal agent coordination logs (optional to keep sanitized or omit from the public release branch):** `AGENTS.md`, `START-HERE.md`, `STATE.md`, `TASKS.md`, `HISTORY.md`, `DECISIONS.md`, `PROJECT.md`. All are scanned for secrets and local absolute paths before checkpointing, and none are packaged into the wheel or sdist.
-
-The owner has confirmed the package name `git2lore`, the MIT license, the author `Mahdi Zaied` and the source URL `https://github.com/Mahdizaied1/git2lore`. Publication still needs a public repository and explicit approval for any push, upload or announcement. Recorded candidate artifacts, checksums and the GO/NO-GO decision are in `RELEASE_READINESS.md` in the source repository.
+The owner has confirmed the package name `git2lore`, the MIT license, the author `Mahdi Zaied` and the source URL `https://github.com/Mahdizaied1/git2lore`. Publication requires a public repository and explicit approval for any push, upload or announcement.
