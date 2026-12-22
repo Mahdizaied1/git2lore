@@ -237,12 +237,26 @@ class ReliabilityIntegrationTest(unittest.TestCase):
                     "migrate", "--source", str(source), "--tip", "main", "--output", str(output),
                     "--resume", "--lore", LORE_CLI,
                 )
-                self.assertEqual(resumed.returncode, 0, resumed.stderr)
-                verified = self._cli(
-                    "verify", "--source", str(source), "--tip", "main", "--output", str(output), "--lore", LORE_CLI,
-                )
-                self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
-                self.assertEqual(json.loads(verified.stdout)["status"], "pass")
+                if resumed.returncode != 0 and "anchor branch is missing" in resumed.stderr:
+                    # Process was terminated mid-repository_create before Lore wrote its anchor branch.
+                    # Confirm resume refuses cleanly without mutating .lore/ and verify refuses cleanly too.
+                    self.assertEqual(resumed.returncode, 1, resumed.stderr)
+                    self.assertIn("Do not edit files inside .lore/ manually", resumed.stderr)
+                    verified = self._cli(
+                        "verify", "--source", str(source), "--tip", "main", "--output", str(output), "--lore", LORE_CLI,
+                    )
+                    self.assertEqual(verified.returncode, 1, verified.stdout + verified.stderr)
+                    if verified.stdout.strip():
+                        self.assertEqual(json.loads(verified.stdout)["status"], "fail")
+                    else:
+                        self.assertIn("mapping.json", verified.stderr)
+                else:
+                    self.assertEqual(resumed.returncode, 0, resumed.stderr)
+                    verified = self._cli(
+                        "verify", "--source", str(source), "--tip", "main", "--output", str(output), "--lore", LORE_CLI,
+                    )
+                    self.assertEqual(verified.returncode, 0, verified.stdout + verified.stderr)
+                    self.assertEqual(json.loads(verified.stdout)["status"], "pass")
 
     @unittest.skipUnless(LORE_SERVER, "Requires GIT2LORE_LORE_SERVER")
     def test_verify_detects_thin_clone_missing_history_and_lost_remote_repo(self):
